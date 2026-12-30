@@ -111,8 +111,11 @@ void configure_provider(Ort::SessionOptions& opts, ExecutionProvider ep) {
     OrtMIGraphXProviderOptions mgx_opts{};
     mgx_opts.device_id = 0;
     mgx_opts.migraphx_fp16_enable = 1;
+#if ORT_API_VERSION >= 23
+    // These fields were added to OrtMIGraphXProviderOptions in ONNX Runtime 1.23.
     mgx_opts.migraphx_mem_limit = SIZE_MAX;
     mgx_opts.migraphx_arena_extend_strategy = 1;
+#endif
     opts.AppendExecutionProvider_MIGraphX(mgx_opts);
   } else if (ep == ExecutionProvider::ROCm) {
     OrtROCMProviderOptions rocm_opts{};

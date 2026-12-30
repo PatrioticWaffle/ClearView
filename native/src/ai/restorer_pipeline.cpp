@@ -788,11 +788,13 @@ ProcessedFrame RestorerPipeline::process_frame(const RgbFrame& input, const Pipe
   result.timings.upscale_ms = elapsed_ms(t3);
 
   // Stage 4: Temporal Lock + Color Fix + Organic Film Grain
+  // Color-match against the inpainted frame, not the raw input: inside masked regions the raw
+  // input's low frequencies are the mosaic/bar itself and would paint the censor blocks back in.
   RgbFrame polished = apply_temporal_lock(input, upscaled, cfg.temporal_lock_blend);
   if (cfg.color_fix == ColorFixMode::Wavelet) {
-    polished = wavelet_color_fix_rgb(polished, input);
+    polished = wavelet_color_fix_rgb(polished, inpainted);
   } else if (cfg.color_fix == ColorFixMode::Reinhard) {
-    polished = reinhard_color_fix_rgb(polished, input);
+    polished = reinhard_color_fix_rgb(polished, inpainted);
   }
   if (cfg.grain_strength > 0.002f) {
     polished = apply_film_grain_rgb(polished, cfg.grain_strength, input.frame_index + 1);

@@ -34,14 +34,12 @@ def process_image_files(
     print(f"[ImagePipeline] Running on {describe_device(device)} (dtype={dtype})")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    originals: list[np.ndarray] = []
     frames: list[np.ndarray] = []
     for p in input_paths:
         bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
         if bgr is None:
             raise RuntimeError(f"Could not read image: {p}")
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        originals.append(rgb)
         # Stage 0: Pre-upscale cleanup (de-interlace + JPEG/macroblock de-artifacting)
         frames.append(preprocess_frame(rgb, cfg.preprocess))
 
@@ -78,6 +76,11 @@ def process_image_files(
                 for i in tqdm(range(len(frames)), desc="Pass 2/5 FFC Inpaint", leave=False):
                     frames[i] = inp.inpaint_frame(frames[i], masks[i])
 
+    # Color reference for post-processing: the inpainted frame, not the raw input. The raw input's
+    # low frequencies inside masked regions are the mosaic/bar itself, so matching against it would
+    # paint the censor blocks back over the restored area.
+    color_refs = [f.copy() for f in frames]
+
     # Pass 3: Tiled Upscaling (Spandrel ESRGAN/SwinIR/HAT/DAT/SPAN or CompactSPANUpscaler)
     if cfg.upscaler.enabled:
         with UpscalerStage(cfg.upscaler, device, dtype) as up:
@@ -99,7 +102,7 @@ def process_image_files(
     # Post-processing (Wavelet/Reinhard Color Fix + Optional Organic Film Grain) & Save
     out_paths: list[Path] = []
     for i, p in enumerate(input_paths):
-        final_rgb = postprocess_frame(frames[i], originals[i], cfg.postprocess, frame_seed=cfg.runtime.seed + i)
+        final_rgb = postprocess_frame(frames[i], color_refs[i], cfg.postprocess, frame_seed=cfg.runtime.seed + i)
         out_path = output_dir / f"{p.stem}_restored.png"
         cv2.imwrite(str(out_path), cv2.cvtColor(final_rgb, cv2.COLOR_RGB2BGR))
         out_paths.append(out_path)

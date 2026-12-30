@@ -137,6 +137,11 @@ def _process_chunk_stages(
             with InpainterStage(cfg.inpainter, device, dtype) as inp_s:
                 work = [inp_s.inpaint_frame(f, m) if m.any() else f for f, m in zip(work, masks)]
 
+    # Color reference for post-processing: the inpainted frames, not the raw input. The raw input's
+    # low frequencies inside masked regions are the mosaic/bar itself, so matching against it would
+    # paint the censor blocks back over the restored area.
+    color_refs = [f.copy() for f in work]
+
     # Pass 3: Tiled Upscaling (Spandrel ESRGAN/SwinIR/HAT/DAT/SPAN or CompactSPANUpscaler)
     if cfg.upscaler.enabled:
         with UpscalerStage(cfg.upscaler, device, dtype) as up:
@@ -154,12 +159,45 @@ def _process_chunk_stages(
 
     # Pass 6: Temporal Consistency Locking + Color/Grain Matching
     final_frames: list[np.ndarray] = []
-    for i, (orig_f, rest_f) in enumerate(zip(orig_chunk, work)):
+    for i, (orig_f, ref_f, rest_f) in enumerate(zip(orig_chunk, color_refs, work)):
+        # Optical flow still runs on the untouched input; only color matching uses the inpainted reference.
         locked = locker.apply(orig_f, rest_f)
-        polished = postprocess_frame(locked, orig_f, cfg.postprocess, frame_seed=cfg.runtime.seed + seed_offset + i)
+        polished = postprocess_frame(locked, ref_f, cfg.postprocess, frame_seed=cfg.runtime.seed + seed_offset + i)
         final_frames.append(polished)
 
     return final_frames
+
+
+def expand_with_interpolation(
+    frames: list[np.ndarray],
+    prev_tail: np.ndarray | None,
+    interpolator: FrameInterpolator,
+    mult: int,
+) -> tuple[list[np.ndarray], np.ndarray | None]:
+    """Expand restored frames to exactly ``len(frames) * mult`` output frames.
+
+    Each input frame is preceded by ``mult - 1`` in-between frames interpolated from the previous
+    frame. At a scene start (``prev_tail is None``) there is nothing to interpolate from, so the first
+    frame is held for ``mult`` slots instead. Keeping the count fixed keeps audio in sync and lets crash
+    recovery map input chunks to output frame indices.
+
+    Returns (frames_to_write, new_prev_tail).
+    """
+    if not frames:
+        return [], prev_tail
+    if mult <= 1:
+        return list(frames), frames[-1]
+
+    out: list[np.ndarray] = []
+    for f_curr in frames:
+        for step in range(1, mult):
+            if prev_tail is None:
+                out.append(f_curr)
+            else:
+                out.append(interpolator.interpolate_pair(prev_tail, f_curr, t=step / float(mult)))
+        out.append(f_curr)
+        prev_tail = f_curr
+    return out, prev_tail
 
 
 def _encode_png_sequence(
@@ -319,19 +357,9 @@ def process_video(
                 )
 
                 # Optional frame interpolation inside scene boundaries.
-                if cfg.interpolation.enabled and mult > 1:
-                    seq_to_write: list[np.ndarray] = []
-                    for f_curr in restored_chunk:
-                        if prev_tail_frame is not None:
-                            for step in range(1, mult):
-                                seq_to_write.append(
-                                    interpolator.interpolate_pair(prev_tail_frame, f_curr, t=step / float(mult))
-                                )
-                        seq_to_write.append(f_curr)
-                        prev_tail_frame = f_curr
-                else:
-                    seq_to_write = restored_chunk
-                    prev_tail_frame = restored_chunk[-1]
+                seq_to_write, prev_tail_frame = expand_with_interpolation(
+                    restored_chunk, prev_tail_frame, interpolator, mult
+                )
 
                 for frame_out in seq_to_write:
                     _atomic_write_png(frames_dir / f"frame_{out_frame_idx:08d}.png", frame_out)

@@ -13,17 +13,26 @@ from media_restorer.pipeline.video_pipeline import VIDEO_EXTENSIONS, process_vid
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="media-restore",
-        description="16 GB ROCm image & video occlusion restorer and super-resolution pipeline.",
+        description="ClearView: ROCm image & video occlusion restorer, generative refiner, and upscaler.",
     )
     parser.add_argument("--input", "-i", type=Path, required=True, help="Input image, folder, or video file")
     parser.add_argument("--output", "-o", type=Path, required=True, help="Output file or directory")
-    parser.add_argument("--config", "-c", type=Path, default=None, help="Path to YAML config (e.g. configs/default.yaml)")
+    parser.add_argument("--config", "-c", type=Path, default=None, help="Path to YAML config")
     parser.add_argument("--mask", type=Path, default=None, help="Optional manual binary mask for a single image")
     parser.add_argument("--save-masks", action="store_true", help="Save predicted occlusion masks for inspection")
-    parser.add_argument("--no-segment", action="store_true", help="Disable Stage 1 automatic occlusion detection")
-    parser.add_argument("--no-inpaint", action="store_true", help="Disable Stage 2 inpainting")
-    parser.add_argument("--no-upscale", action="store_true", help="Disable Stage 3 upscaling")
-    parser.add_argument("--spandrel-weights", type=Path, default=None, help="Override upscaler with a Spandrel model file")
+    parser.add_argument("--no-segment", action="store_true", help="Disable automatic occlusion detection")
+    parser.add_argument("--no-inpaint", action="store_true", help="Disable inpainting")
+    parser.add_argument("--no-upscale", action="store_true", help="Disable upscaling")
+    parser.add_argument("--spandrel-weights", type=Path, default=None, help="Spandrel model (ESRGAN/SwinIR/HAT/DAT/SPAN)")
+    parser.add_argument("--inpaint-backend", choices=["ffc", "sdxl", "propainter"], default=None)
+    parser.add_argument("--creativity", type=float, default=None, help="ControlNet Tile denoise (0.1-0.6); enables pass")
+    parser.add_argument("--deinterlace", action="store_true", help="Enable pre-upscale de-interlacing")
+    parser.add_argument("--deartifact", type=float, default=None, help="Pre-upscale JPEG/macroblock cleanup (0.0-1.0)")
+    parser.add_argument("--color-fix", choices=["none", "wavelet", "reinhard"], default=None)
+    parser.add_argument("--grain", type=float, default=None, help="Post-upscale organic film grain (0.0-0.2)")
+    parser.add_argument("--temporal-lock", action="store_true", help="Enable optical-flow temporal texture lock")
+    parser.add_argument("--interpolate", type=int, default=None, help="Frame interpolation multiplier (e.g. 2 for 2x FPS)")
+    parser.add_argument("--face-restore", action="store_true", help="Enable GFPGAN/YOLO face & detail restoration")
     return parser
 
 
@@ -40,6 +49,26 @@ def main(argv: list[str] | None = None) -> None:
         cfg.upscaler.enabled = False
     if args.spandrel_weights is not None:
         cfg.upscaler.spandrel_weights = str(args.spandrel_weights)
+    if args.inpaint_backend is not None:
+        cfg.inpainter.backend = args.inpaint_backend
+    if args.creativity is not None:
+        cfg.generative.enabled = args.creativity > 0.01
+        cfg.generative.creativity = args.creativity
+    if args.deinterlace:
+        cfg.preprocess.deinterlace = True
+    if args.deartifact is not None:
+        cfg.preprocess.deartifact_strength = args.deartifact
+    if args.color_fix is not None:
+        cfg.postprocess.color_fix = args.color_fix
+    if args.grain is not None:
+        cfg.postprocess.grain_strength = args.grain
+    if args.temporal_lock:
+        cfg.temporal.temporal_lock = True
+    if args.interpolate is not None and args.interpolate > 1:
+        cfg.interpolation.enabled = True
+        cfg.interpolation.multiplier = args.interpolate
+    if args.face_restore:
+        cfg.face_detailer.enabled = True
 
     if args.input.is_file() and args.input.suffix.lower() in VIDEO_EXTENSIONS:
         out = process_video(args.input, args.output, cfg)

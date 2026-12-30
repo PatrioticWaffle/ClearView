@@ -31,15 +31,21 @@ class RestorerPipeline {
   void unload_all();
   void reset_temporal_history();
 
+  // Manual viewport brush mask (merged with automatic segmenter mask).
+  void set_manual_mask(const MaskFrame& mask);
+  void clear_manual_mask();
+
   ModelStatus status() const;
 
-  // Execute enabled stages on one RGB24 frame.
+  // Execute pre-process, scene-cut check, AI stages, temporal lock, and color/grain post-process.
   ProcessedFrame process_frame(const RgbFrame& input, const PipelineConfig& cfg);
 
  private:
+  bool detect_scene_cut(const RgbFrame& frame, float threshold);
   MaskFrame run_segmenter(const RgbFrame& frame, const PipelineConfig& cfg);
   RgbFrame run_inpainter_roi(const RgbFrame& frame, const MaskFrame& mask, const PipelineConfig& cfg);
   RgbFrame run_upscaler_tiled(const RgbFrame& frame, const PipelineConfig& cfg);
+  RgbFrame apply_temporal_lock(const RgbFrame& orig, const RgbFrame& restored, float blend);
 
   mutable std::mutex mu_;
   OrtModelSession seg_session_;
@@ -47,7 +53,10 @@ class RestorerPipeline {
   OrtModelSession up_session_;
   std::string last_error_;
 
+  MaskFrame manual_mask_;
   std::deque<MaskFrame> mask_history_;
+  RgbFrame prev_scene_thumb_;
+  RgbFrame prev_restored_;
 };
 
 }  // namespace clearview

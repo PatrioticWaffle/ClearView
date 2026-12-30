@@ -1,4 +1,4 @@
-"""Typed configuration dataclasses and YAML loader."""
+"""Typed configuration dataclasses and YAML loader for ClearView."""
 
 from __future__ import annotations
 
@@ -15,6 +15,21 @@ class RuntimeConfig:
     dtype: str = "bfloat16"
     num_workers: int = 4
     seed: int = 42
+    offline_only: bool = True         # Never phone home; load local weights only when true
+    offload_between_stages: bool = True
+
+
+@dataclass
+class PreprocessConfig:
+    deinterlace: bool = False         # Remove interlaced scanlines (bob/yadif style)
+    deartifact_strength: float = 0.0  # 0.0 = off, 0.1..1.0 = edge-preserving JPEG/macroblock cleanup
+
+
+@dataclass
+class PostprocessConfig:
+    color_fix: str = "wavelet"        # "none" | "wavelet" | "reinhard"
+    grain_strength: float = 0.0       # 0.0 = off, 0.02..0.15 = subtle organic film grain
+    grain_size: float = 1.0           # 1.0 = fine 1px grain, 1.5..2.5 = 35mm-style grain
 
 
 @dataclass
@@ -31,7 +46,14 @@ class SegmenterConfig:
 @dataclass
 class InpainterConfig:
     enabled: bool = True
+    backend: str = "ffc"              # "ffc" | "sdxl" | "propainter"
     weights: str | None = None
+    sdxl_model_path: str | None = None  # Local HF folder or single-file checkpoint for SDXL-Inpaint
+    propainter_root: str | None = None  # Optional local ProPainter checkout for video inpainting
+    prompt: str = "high quality, detailed, natural texture, sharp focus"
+    negative_prompt: str = "blurry, mosaic, censored, artifacts, distorted"
+    steps: int = 20
+    guidance_scale: float = 6.5
     base_channels: int = 48
     num_ffc_blocks: int = 6
     onnx_safe: bool = True
@@ -46,11 +68,56 @@ class UpscalerConfig:
     enabled: bool = True
     scale: int = 4
     weights: str | None = None
-    spandrel_weights: str | None = None
+    spandrel_weights: str | None = None  # ESRGAN, SwinIR, HAT, DAT, SPAN (.pth / .safetensors)
     num_channels: int = 48
     num_blocks: int = 6
     tile_size: int = 512
     tile_overlap: int = 32
+
+
+@dataclass
+class GenerativeRefineConfig:
+    enabled: bool = False
+    creativity: float = 0.25          # Denoise slider: 0.1-0.2 faithful, 0.4-0.6 generative textures
+    base_model_path: str | None = None
+    controlnet_tile_path: str | None = None
+    prompt: str = "masterpiece, ultra detailed texture, crisp focus, natural lighting"
+    negative_prompt: str = "blurry, plastic skin, artifacts, oversaturated, jpeg noise"
+    steps: int = 18
+    guidance_scale: float = 5.5
+    controlnet_scale: float = 0.75
+    tile_size: int = 768
+    tile_overlap: int = 64
+
+
+@dataclass
+class FaceDetailerConfig:
+    enabled: bool = False
+    backend: str = "auto"             # "auto" | "codeformer" | "gfpgan" | "yolo_crop"
+    fidelity_weight: float = 0.7      # 0.0 = max restoration, 1.0 = max original identity fidelity
+    codeformer_weights: str | None = None
+    gfpgan_weights: str | None = None
+    yolo_weights: str | None = None   # YOLO face/hand detector .pt (ADetailer-style)
+    yolo_conf: float = 0.35
+    crop_size: int = 512
+    crop_pad: int = 48
+
+
+@dataclass
+class TemporalConfig:
+    scene_detection: bool = True
+    scene_threshold: float = 27.0     # PySceneDetect ContentDetector threshold (or histogram fallback)
+    temporal_lock: bool = False       # Bidirectional optical-flow temporal texture lock
+    temporal_blend: float = 0.35      # 0.0 = off, 0.2..0.5 = strength of warped previous frame lock
+    flow_occlusion_thresh: float = 2.5
+
+
+@dataclass
+class InterpolationConfig:
+    enabled: bool = False
+    multiplier: int = 2               # 2 = 24->48 or 30->60 fps
+    backend: str = "auto"             # "auto" (RIFE if weights provided else DIS optical flow) | "rife" | "flow"
+    rife_weights: str | None = None   # Optional RIFE ONNX/TorchScript weights
 
 
 @dataclass
@@ -60,6 +127,9 @@ class VideoConfig:
     crf: int = 18
     codec: str = "libx264"
     pix_fmt: str = "yuv420p"
+    crash_recovery: bool = True       # Persist restored frames as PNGs on disk so crashes resume cleanly
+    work_dir: str = "outputs/work_cache"
+    keep_frame_cache: bool = False
 
 
 @dataclass
@@ -124,9 +194,15 @@ class TrainingConfig:
 @dataclass
 class AppConfig:
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    preprocess: PreprocessConfig = field(default_factory=PreprocessConfig)
+    postprocess: PostprocessConfig = field(default_factory=PostprocessConfig)
     segmenter: SegmenterConfig = field(default_factory=SegmenterConfig)
     inpainter: InpainterConfig = field(default_factory=InpainterConfig)
     upscaler: UpscalerConfig = field(default_factory=UpscalerConfig)
+    generative: GenerativeRefineConfig = field(default_factory=GenerativeRefineConfig)
+    face_detailer: FaceDetailerConfig = field(default_factory=FaceDetailerConfig)
+    temporal: TemporalConfig = field(default_factory=TemporalConfig)
+    interpolation: InterpolationConfig = field(default_factory=InterpolationConfig)
     video: VideoConfig = field(default_factory=VideoConfig)
     degradation: DegradationConfig = field(default_factory=DegradationConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
@@ -147,9 +223,15 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     train_raw = raw.get("training") or {}
     return AppConfig(
         runtime=_merge_dataclass(RuntimeConfig, raw.get("runtime")),
+        preprocess=_merge_dataclass(PreprocessConfig, raw.get("preprocess")),
+        postprocess=_merge_dataclass(PostprocessConfig, raw.get("postprocess")),
         segmenter=_merge_dataclass(SegmenterConfig, raw.get("segmenter")),
         inpainter=_merge_dataclass(InpainterConfig, raw.get("inpainter")),
         upscaler=_merge_dataclass(UpscalerConfig, raw.get("upscaler")),
+        generative=_merge_dataclass(GenerativeRefineConfig, raw.get("generative")),
+        face_detailer=_merge_dataclass(FaceDetailerConfig, raw.get("face_detailer")),
+        temporal=_merge_dataclass(TemporalConfig, raw.get("temporal")),
+        interpolation=_merge_dataclass(InterpolationConfig, raw.get("interpolation")),
         video=_merge_dataclass(VideoConfig, raw.get("video")),
         degradation=_merge_dataclass(DegradationConfig, raw.get("degradation")),
         training=TrainingConfig(

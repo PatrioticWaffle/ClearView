@@ -50,7 +50,7 @@ void upload_mask_overlay_texture(GLuint& tex, int& cur_w, int& cur_h, const Mask
       rgba[i * 4 + 0] = 255;
       rgba[i * 4 + 1] = 60;
       rgba[i * 4 + 2] = 90;
-      rgba[i * 4 + 3] = 120;
+      rgba[i * 4 + 3] = 125;
     }
   }
 
@@ -118,11 +118,38 @@ void AppUI::init_style() {
 
 void AppUI::set_initial_source(const std::string& uri) {
   copy_to_buf(uri, uri_buf_.data(), uri_buf_.size());
+  manual_mask_ = MaskFrame{};
+  engine_.pipeline().clear_manual_mask();
   std::string err;
   if (!engine_.open_source(uri, cfg_, err)) {
     ui_notice_ = err;
     ui_notice_is_error_ = true;
   }
+}
+
+void AppUI::paint_brush_at(int cx, int cy, int radius, uint8_t value) {
+  if (orig_w_ <= 0 || orig_h_ <= 0) return;
+  if (manual_mask_.width != orig_w_ || manual_mask_.height != orig_h_) {
+    manual_mask_.width = orig_w_;
+    manual_mask_.height = orig_h_;
+    manual_mask_.data.assign(static_cast<size_t>(orig_w_) * static_cast<size_t>(orig_h_), 0);
+  }
+  const int r2 = radius * radius;
+  const int y0 = std::max(0, cy - radius);
+  const int y1 = std::min(orig_h_ - 1, cy + radius);
+  const int x0 = std::max(0, cx - radius);
+  const int x1 = std::min(orig_w_ - 1, cx + radius);
+  for (int y = y0; y <= y1; ++y) {
+    int dy = y - cy;
+    for (int x = x0; x <= x1; ++x) {
+      int dx = x - cx;
+      if (dx * dx + dy * dy <= r2) {
+        manual_mask_.data[static_cast<size_t>(y) * orig_w_ + x] = value;
+      }
+    }
+  }
+  upload_mask_overlay_texture(tex_mask_, mask_w_, mask_h_, manual_mask_);
+  brush_dirty_ = true;
 }
 
 void AppUI::update_textures(const ProcessedFrame& pf) {
@@ -143,11 +170,14 @@ void AppUI::render_top_bar(const EngineTelemetry& tele) {
 
   ImGui::SameLine();
   if (ImGui::Button("Open", ImVec2(66, 0)) || enter) {
+    manual_mask_ = MaskFrame{};
+    engine_.pipeline().clear_manual_mask();
     std::string err;
     if (engine_.open_source(uri_buf_.data(), cfg_, err)) {
       ui_notice_.clear();
     } else {
       ui_notice_ = err;
+      ui_notice_is_error_ = true;
     }
   }
   ImGui::SameLine();
@@ -167,7 +197,6 @@ void AppUI::render_top_bar(const EngineTelemetry& tele) {
     engine_.update_config(cfg_);
   }
 
-  // Timeline / Seek bar + Live badge
   if (tele.is_open && tele.media.is_live_stream) {
     ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "[LIVE STREAM]");
     ImGui::SameLine();
@@ -190,24 +219,38 @@ void AppUI::render_top_bar(const EngineTelemetry& tele) {
 }
 
 void AppUI::render_viewport(const EngineTelemetry& tele) {
-  ImGui::BeginChild("ViewportPane", ImVec2(ImGui::GetContentRegionAvail().x - 360.0f, 0), true);
+  ImGui::BeginChild("ViewportPane", ImVec2(ImGui::GetContentRegionAvail().x - 375.0f, 0), true);
 
-  // View mode toolbar
   const char* modes[] = {"Split Wipe", "Restored", "Original", "Side-by-Side"};
-  ImGui::SetNextItemWidth(135.0f);
+  ImGui::SetNextItemWidth(120.0f);
   ImGui::Combo("View", &view_mode_, modes, 4);
   ImGui::SameLine();
-  ImGui::Checkbox("Mask Overlay", &show_mask_overlay_);
-  if (view_mode_ == 0) {
+  ImGui::Checkbox("Mask", &show_mask_overlay_);
+  ImGui::SameLine();
+  if (ImGui::Checkbox("Brush Mask", &brush_mode_)) {
+    if (brush_mode_) show_mask_overlay_ = true;
+  }
+  if (brush_mode_) {
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(140.0f);
+    ImGui::SetNextItemWidth(90.0f);
+    ImGui::SliderInt("Size", &brush_radius_, 4, 80);
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) {
+      manual_mask_ = MaskFrame{};
+      engine_.pipeline().clear_manual_mask();
+      engine_.reprocess_current_frame();
+    }
+  } else if (view_mode_ == 0) {
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(115.0f);
     ImGui::SliderFloat("Split", &split_pos_, 0.0f, 1.0f, "%.2f");
   }
-  ImGui::SameLine();
-  ImGui::TextDisabled("  In: %dx%d -> Out: %dx%d | AI: %.1f ms (Seg %.1f / Inp %.1f / Up %.1f)",
+
+  ImGui::TextDisabled("In: %dx%d -> Out: %dx%d | AI: %.1f ms (Seg %.1f / Inp %.1f / Up %.1f)%s",
                       orig_w_, orig_h_, rest_w_, rest_h_,
                       last_timings_.total_ms, last_timings_.segment_ms,
-                      last_timings_.inpaint_ms, last_timings_.upscale_ms);
+                      last_timings_.inpaint_ms, last_timings_.upscale_ms,
+                      brush_mode_ ? "  |  LMB: Paint Mask, RMB: Erase" : "");
 
   ImGui::Separator();
 
@@ -216,11 +259,10 @@ void AppUI::render_viewport(const EngineTelemetry& tele) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
 
   if (tex_orig_ == 0 || orig_w_ <= 0 || orig_h_ <= 0) {
-    ImVec2 center(origin.x + avail.x * 0.5f - 170.0f, origin.y + avail.y * 0.5f - 20.0f);
+    ImVec2 center(origin.x + avail.x * 0.5f - 180.0f, origin.y + avail.y * 0.5f - 20.0f);
     ImGui::SetCursorScreenPos(center);
-    ImGui::TextDisabled("No active video/stream.\nEnter a local path or RTSP/HLS URL above and click Open.");
+    ImGui::TextDisabled("No active image/video/stream.\nDrag & drop a file here or enter a path/URL above.");
   } else if (view_mode_ == 3) {
-    // Side-by-Side comparison
     const float half_w = std::max(10.0f, (avail.x - 10.0f) * 0.5f);
     const float aspect = static_cast<float>(orig_w_) / static_cast<float>(orig_h_);
     float disp_w = half_w;
@@ -240,7 +282,6 @@ void AppUI::render_viewport(const EngineTelemetry& tele) {
     dl->AddText(ImVec2(l0.x + 8, l0.y + 8), IM_COL32(255, 255, 255, 220), "ORIGINAL");
     dl->AddText(ImVec2(r0.x + 8, r0.y + 8), IM_COL32(80, 230, 255, 230), "RESTORED");
   } else {
-    // Fit aspect ratio cleanly inside viewport
     const float aspect = static_cast<float>(orig_w_) / static_cast<float>(orig_h_);
     float disp_w = avail.x;
     float disp_h = disp_w / aspect;
@@ -251,12 +292,27 @@ void AppUI::render_viewport(const EngineTelemetry& tele) {
     ImVec2 p0(origin.x + (avail.x - disp_w) * 0.5f, origin.y + (avail.y - disp_h) * 0.5f);
     ImVec2 p1(p0.x + disp_w, p0.y + disp_h);
 
-    // Draggable split divider interaction
     ImGui::SetCursorScreenPos(p0);
-    ImGui::InvisibleButton("##viewport_drag", ImVec2(disp_w, disp_h));
-    if (view_mode_ == 0 && (ImGui::IsItemActive() || (ImGui::IsItemHovered() && ImGui::IsMouseDown(0)))) {
-      float mx = ImGui::GetIO().MousePos.x;
-      split_pos_ = std::clamp((mx - p0.x) / std::max(1.0f, disp_w), 0.0f, 1.0f);
+    ImGui::InvisibleButton("##viewport_canvas", ImVec2(disp_w, disp_h),
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+
+    const bool hovered = ImGui::IsItemHovered();
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+
+    if (brush_mode_) {
+      if (hovered && (ImGui::IsMouseDown(0) || ImGui::IsMouseDown(1))) {
+        float u = std::clamp((mouse.x - p0.x) / std::max(1.0f, disp_w), 0.0f, 1.0f);
+        float v = std::clamp((mouse.y - p0.y) / std::max(1.0f, disp_h), 0.0f, 1.0f);
+        int px = static_cast<int>(u * static_cast<float>(orig_w_ - 1));
+        int py = static_cast<int>(v * static_cast<float>(orig_h_ - 1));
+        paint_brush_at(px, py, brush_radius_, ImGui::IsMouseDown(0) ? 255 : 0);
+      } else if (brush_dirty_) {
+        brush_dirty_ = false;
+        engine_.pipeline().set_manual_mask(manual_mask_);
+        engine_.reprocess_current_frame();
+      }
+    } else if (view_mode_ == 0 && (ImGui::IsItemActive() || (hovered && ImGui::IsMouseDown(0)))) {
+      split_pos_ = std::clamp((mouse.x - p0.x) / std::max(1.0f, disp_w), 0.0f, 1.0f);
     }
 
     if (view_mode_ == 1) {
@@ -274,6 +330,11 @@ void AppUI::render_viewport(const EngineTelemetry& tele) {
 
     if (show_mask_overlay_ && tex_mask_) {
       dl->AddImage((ImTextureID)(intptr_t)tex_mask_, p0, p1);
+    }
+
+    if (brush_mode_ && hovered) {
+      float screen_r = static_cast<float>(brush_radius_) * (disp_w / std::max(1.0f, static_cast<float>(orig_w_)));
+      dl->AddCircle(mouse, std::max(3.0f, screen_r), IM_COL32(255, 90, 110, 230), 24, 1.5f);
     }
   }
 
@@ -305,20 +366,21 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
     if (ImGui::Button("Load Models", ImVec2(140, 0))) {
       std::string err;
       ui_notice_.clear();
-      if (seg_path_buf_[0] != '\0') {
-        if (!engine_.pipeline().load_segmenter(seg_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
-          ui_notice_ = err;
-        }
+      ui_notice_is_error_ = false;
+      if (seg_path_buf_[0] != '\0' &&
+          !engine_.pipeline().load_segmenter(seg_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
+        ui_notice_ = err;
+        ui_notice_is_error_ = true;
       }
-      if (inp_path_buf_[0] != '\0') {
-        if (!engine_.pipeline().load_inpainter(inp_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
-          ui_notice_ = err;
-        }
+      if (inp_path_buf_[0] != '\0' &&
+          !engine_.pipeline().load_inpainter(inp_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
+        ui_notice_ = err;
+        ui_notice_is_error_ = true;
       }
-      if (up_path_buf_[0] != '\0') {
-        if (!engine_.pipeline().load_upscaler(up_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
-          ui_notice_ = err;
-        }
+      if (up_path_buf_[0] != '\0' &&
+          !engine_.pipeline().load_upscaler(up_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
+        ui_notice_ = err;
+        ui_notice_is_error_ = true;
       }
       engine_.reprocess_current_frame();
     }
@@ -335,7 +397,22 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
   }
 
   bool changed = false;
-  if (ImGui::CollapsingHeader("Pipeline Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (ImGui::CollapsingHeader("Pre / Post & Temporal Filters", ImGuiTreeNodeFlags_DefaultOpen)) {
+    changed |= ImGui::Checkbox("De-interlace Scanlines", &cfg_.deinterlace);
+    changed |= ImGui::SliderFloat("De-artifact / Deblock", &cfg_.deartifact_strength, 0.0f, 1.0f, "%.2f");
+    changed |= ImGui::SliderFloat("Scene Cut Thresh", &cfg_.scene_cut_threshold, 0.0f, 60.0f, "%.1f");
+    changed |= ImGui::SliderFloat("Temporal Lock", &cfg_.temporal_lock_blend, 0.0f, 0.60f, "%.2f");
+
+    const char* color_modes[] = {"None", "Wavelet Color Fix", "Reinhard Transfer"};
+    int cm = static_cast<int>(cfg_.color_fix);
+    if (ImGui::Combo("Color Fix", &cm, color_modes, 3)) {
+      cfg_.color_fix = static_cast<ColorFixMode>(cm);
+      changed = true;
+    }
+    changed |= ImGui::SliderFloat("Film Grain", &cfg_.grain_strength, 0.0f, 0.20f, "%.3f");
+  }
+
+  if (ImGui::CollapsingHeader("AI Pipeline Controls")) {
     changed |= ImGui::Checkbox("Enable Segmenter", &cfg_.enable_segmenter);
     changed |= ImGui::SliderFloat("Mask Thresh", &cfg_.mask_threshold, 0.1f, 0.9f, "%.2f");
     changed |= ImGui::SliderInt("Mask Dilate", &cfg_.mask_dilate_px, 0, 24);
@@ -352,14 +429,14 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
     changed |= ImGui::SliderInt("Tile Size", &cfg_.tile_size, 128, 512);
     changed |= ImGui::SliderInt("Tile Overlap", &cfg_.tile_overlap, 0, 64);
     changed |= ImGui::Checkbox("Loop Local File", &cfg_.loop_file);
+  }
 
-    if (changed) {
-      engine_.update_config(cfg_);
-    }
-    if (ImGui::Button("Reprocess Current Frame", ImVec2(-1, 0))) {
-      engine_.update_config(cfg_);
-      engine_.reprocess_current_frame();
-    }
+  if (changed) {
+    engine_.update_config(cfg_);
+  }
+  if (ImGui::Button("Reprocess Current Frame", ImVec2(-1, 0))) {
+    engine_.update_config(cfg_);
+    engine_.reprocess_current_frame();
   }
 
   if (ImGui::CollapsingHeader("Image Export (PNG / JPG)", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -387,7 +464,7 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
     }
   }
 
-  if (ImGui::CollapsingHeader("Video / Stream Export (VAAPI)", ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (ImGui::CollapsingHeader("Video / Stream Export (VAAPI)")) {
     ImGui::InputText("Output", export_path_buf_.data(), export_path_buf_.size());
     const char* codecs[] = {"h264_vaapi", "hevc_vaapi", "libx264"};
     static int codec_idx = 0;
@@ -419,6 +496,25 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
       ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "REC: %llu frames (%s)",
                          static_cast<unsigned long long>(tele.exported_frames),
                          tele.active_export_codec.c_str());
+    }
+  }
+
+  if (ImGui::CollapsingHeader("Batch Queue")) {
+    if (ImGui::Button("Add Current Source", ImVec2(155, 0)) && uri_buf_[0] != '\0') {
+      batch_queue_.emplace_back(uri_buf_.data());
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Open Next", ImVec2(90, 0)) && batch_cursor_ < static_cast<int>(batch_queue_.size())) {
+      set_initial_source(batch_queue_[batch_cursor_++]);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clear", ImVec2(60, 0))) {
+      batch_queue_.clear();
+      batch_cursor_ = 0;
+    }
+    for (int i = 0; i < static_cast<int>(batch_queue_.size()); ++i) {
+      const char* prefix = (i < batch_cursor_) ? "[done] " : (i == batch_cursor_ ? "[next] " : "[wait] ");
+      ImGui::TextDisabled("%s%s", prefix, batch_queue_[i].c_str());
     }
   }
 

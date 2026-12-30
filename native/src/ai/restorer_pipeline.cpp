@@ -22,7 +22,6 @@ uint8_t clamp_u8(float v) {
   return static_cast<uint8_t>(v + 0.5f);
 }
 
-// Fast bilinear resize for interleaved RGB24.
 RgbFrame resize_rgb_bilinear(const RgbFrame& src, int dst_w, int dst_h) {
   if (src.width == dst_w && src.height == dst_h) return src;
   RgbFrame dst;
@@ -79,7 +78,221 @@ MaskFrame resize_mask_nearest(const MaskFrame& src, int dst_w, int dst_h) {
   return dst;
 }
 
-// Separable box dilation for uint8 binary mask.
+// Stage 0A: Edge-aware de-interlacing for comb/scanline removal.
+RgbFrame deinterlace_rgb(const RgbFrame& src) {
+  if (src.height < 4) return src;
+  RgbFrame out = src;
+  const int w = src.width, h = src.height;
+  for (int y = 1; y < h; y += 2) {
+    int y_prev = y - 1;
+    int y_next = std::min(h - 1, y + 1);
+    for (int x = 0; x < w; ++x) {
+      const size_t i_cur = (static_cast<size_t>(y) * w + x) * 3;
+      const size_t i_up = (static_cast<size_t>(y_prev) * w + x) * 3;
+      const size_t i_dn = (static_cast<size_t>(y_next) * w + x) * 3;
+      float avg[3] = {
+          0.5f * (src.data[i_up + 0] + src.data[i_dn + 0]),
+          0.5f * (src.data[i_up + 1] + src.data[i_dn + 1]),
+          0.5f * (src.data[i_up + 2] + src.data[i_dn + 2]),
+      };
+      float comb = (std::abs(src.data[i_cur + 0] - avg[0]) +
+                    std::abs(src.data[i_cur + 1] - avg[1]) +
+                    std::abs(src.data[i_cur + 2] - avg[2])) / 3.0f;
+      float alpha = std::clamp((comb - 6.0f) / 18.0f, 0.0f, 1.0f);
+      for (int c = 0; c < 3; ++c) {
+        out.data[i_cur + c] = clamp_u8(avg[c] * alpha + src.data[i_cur + c] * (1.0f - alpha));
+      }
+    }
+  }
+  return out;
+}
+
+// Stage 0B: Fast edge-preserving bilateral de-artifacting / JPEG deblocking.
+RgbFrame deartifact_rgb(const RgbFrame& src, float strength) {
+  float s = std::clamp(strength, 0.0f, 1.0f);
+  if (s <= 0.01f || src.empty()) return src;
+
+  RgbFrame out = src;
+  const int w = src.width, h = src.height;
+  const float inv_2sigma_c = 1.0f / (2.0f * (14.0f + 34.0f * s) * (14.0f + 34.0f * s));
+
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const size_t ci = (static_cast<size_t>(y) * w + x) * 3;
+      const float r0 = src.data[ci + 0], g0 = src.data[ci + 1], b0 = src.data[ci + 2];
+      float sr = 0.0f, sg = 0.0f, sb = 0.0f, wsum = 0.0f;
+      for (int dy = -2; dy <= 2; ++dy) {
+        int ny = std::clamp(y + dy, 0, h - 1);
+        for (int dx = -2; dx <= 2; ++dx) {
+          int nx = std::clamp(x + dx, 0, w - 1);
+          const size_t ni = (static_cast<size_t>(ny) * w + nx) * 3;
+          float dr = src.data[ni + 0] - r0;
+          float dg = src.data[ni + 1] - g0;
+          float db = src.data[ni + 2] - b0;
+          float dist2 = (dr * dr + dg * dg + db * db) / 3.0f;
+          float wt = std::exp(-dist2 * inv_2sigma_c);
+          sr += src.data[ni + 0] * wt;
+          sg += src.data[ni + 1] * wt;
+          sb += src.data[ni + 2] * wt;
+          wsum += wt;
+        }
+      }
+      float inv = 1.0f / std::max(wsum, 1e-6f);
+      float blend = 0.35f + 0.65f * s;
+      out.data[ci + 0] = clamp_u8((sr * inv) * blend + r0 * (1.0f - blend));
+      out.data[ci + 1] = clamp_u8((sg * inv) * blend + g0 * (1.0f - blend));
+      out.data[ci + 2] = clamp_u8((sb * inv) * blend + b0 * (1.0f - blend));
+    }
+  }
+  return out;
+}
+
+// Fast separable box blur on float RGB buffer (used for Wavelet color fix).
+std::vector<float> box_blur_rgb_f32(const std::vector<float>& src, int w, int h, int radius) {
+  if (radius <= 0) return src;
+  std::vector<float> tmp(src.size(), 0.0f);
+  std::vector<float> out(src.size(), 0.0f);
+  const float inv = 1.0f / static_cast<float>(2 * radius + 1);
+
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      float sum[3] = {0.0f, 0.0f, 0.0f};
+      for (int dx = -radius; dx <= radius; ++dx) {
+        size_t i = (static_cast<size_t>(y) * w + std::clamp(x + dx, 0, w - 1)) * 3;
+        sum[0] += src[i + 0];
+        sum[1] += src[i + 1];
+        sum[2] += src[i + 2];
+      }
+      size_t o = (static_cast<size_t>(y) * w + x) * 3;
+      tmp[o + 0] = sum[0] * inv;
+      tmp[o + 1] = sum[1] * inv;
+      tmp[o + 2] = sum[2] * inv;
+    }
+  }
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      float sum[3] = {0.0f, 0.0f, 0.0f};
+      for (int dy = -radius; dy <= radius; ++dy) {
+        size_t i = (static_cast<size_t>(std::clamp(y + dy, 0, h - 1)) * w + x) * 3;
+        sum[0] += tmp[i + 0];
+        sum[1] += tmp[i + 1];
+        sum[2] += tmp[i + 2];
+      }
+      size_t o = (static_cast<size_t>(y) * w + x) * 3;
+      out[o + 0] = sum[0] * inv;
+      out[o + 1] = sum[1] * inv;
+      out[o + 2] = sum[2] * inv;
+    }
+  }
+  return out;
+}
+
+// Post-process A1: Wavelet-style low-frequency color lock (computes low-freq on downsampled grid for speed).
+RgbFrame wavelet_color_fix_rgb(const RgbFrame& target, const RgbFrame& source) {
+  if (target.empty() || source.empty()) return target;
+  const int lw = std::max(16, target.width / 8);
+  const int lh = std::max(16, target.height / 8);
+
+  RgbFrame t_small = resize_rgb_bilinear(target, lw, lh);
+  RgbFrame s_small = resize_rgb_bilinear(source, lw, lh);
+
+  std::vector<float> tf(t_small.data.size()), sf(s_small.data.size());
+  for (size_t i = 0; i < tf.size(); ++i) {
+    tf[i] = static_cast<float>(t_small.data[i]);
+    sf[i] = static_cast<float>(s_small.data[i]);
+  }
+  tf = box_blur_rgb_f32(tf, lw, lh, 3);
+  sf = box_blur_rgb_f32(sf, lw, lh, 3);
+
+  RgbFrame t_low_s = t_small, s_low_s = s_small;
+  for (size_t i = 0; i < tf.size(); ++i) {
+    t_low_s.data[i] = clamp_u8(tf[i]);
+    s_low_s.data[i] = clamp_u8(sf[i]);
+  }
+  RgbFrame t_low = resize_rgb_bilinear(t_low_s, target.width, target.height);
+  RgbFrame s_low = resize_rgb_bilinear(s_low_s, target.width, target.height);
+
+  RgbFrame out = target;
+  for (size_t i = 0; i < out.data.size(); ++i) {
+    float v = static_cast<float>(target.data[i]) - static_cast<float>(t_low.data[i]) + static_cast<float>(s_low.data[i]);
+    out.data[i] = clamp_u8(v);
+  }
+  return out;
+}
+
+// Post-process A2: Reinhard channel mean/std color matching.
+RgbFrame reinhard_color_fix_rgb(const RgbFrame& target, const RgbFrame& source) {
+  if (target.empty() || source.empty()) return target;
+  double t_mean[3] = {0, 0, 0}, s_mean[3] = {0, 0, 0};
+  double t_var[3] = {0, 0, 0}, s_var[3] = {0, 0, 0};
+  const size_t tn = target.data.size() / 3;
+  const size_t sn = source.data.size() / 3;
+
+  for (size_t i = 0; i < tn; ++i)
+    for (int c = 0; c < 3; ++c) t_mean[c] += target.data[i * 3 + c];
+  for (size_t i = 0; i < sn; ++i)
+    for (int c = 0; c < 3; ++c) s_mean[c] += source.data[i * 3 + c];
+  for (int c = 0; c < 3; ++c) {
+    t_mean[c] /= static_cast<double>(std::max<size_t>(1, tn));
+    s_mean[c] /= static_cast<double>(std::max<size_t>(1, sn));
+  }
+  for (size_t i = 0; i < tn; ++i)
+    for (int c = 0; c < 3; ++c) {
+      double d = target.data[i * 3 + c] - t_mean[c];
+      t_var[c] += d * d;
+    }
+  for (size_t i = 0; i < sn; ++i)
+    for (int c = 0; c < 3; ++c) {
+      double d = source.data[i * 3 + c] - s_mean[c];
+      s_var[c] += d * d;
+    }
+
+  float scale[3];
+  for (int c = 0; c < 3; ++c) {
+    double t_std = std::sqrt(t_var[c] / static_cast<double>(std::max<size_t>(1, tn)));
+    double s_std = std::sqrt(s_var[c] / static_cast<double>(std::max<size_t>(1, sn)));
+    scale[c] = static_cast<float>(s_std / std::max(t_std, 1e-3));
+  }
+
+  RgbFrame out = target;
+  for (size_t i = 0; i < tn; ++i) {
+    for (int c = 0; c < 3; ++c) {
+      float v = (static_cast<float>(target.data[i * 3 + c]) - static_cast<float>(t_mean[c])) * scale[c] +
+                static_cast<float>(s_mean[c]);
+      out.data[i * 3 + c] = clamp_u8(v);
+    }
+  }
+  return out;
+}
+
+// Post-process B: Fast deterministic midtone-weighted film grain.
+RgbFrame apply_film_grain_rgb(const RgbFrame& src, float strength, uint64_t seed) {
+  float s = std::clamp(strength, 0.0f, 0.35f);
+  if (s <= 0.002f || src.empty()) return src;
+  RgbFrame out = src;
+  uint64_t state = 0x9E3779B97F4A7C15ull ^ (seed * 6364136223846793005ull);
+  auto next_unit = [&]() -> float {
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    uint32_t v = static_cast<uint32_t>((state * 2685821657736338717ull) >> 40);
+    return (static_cast<float>(v) / 8388608.0f) - 1.0f;  // [-1, 1]
+  };
+
+  const size_t n = out.data.size() / 3;
+  const float amp = s * 255.0f;
+  for (size_t i = 0; i < n; ++i) {
+    float r = out.data[i * 3 + 0], g = out.data[i * 3 + 1], b = out.data[i * 3 + 2];
+    float luma = (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f;
+    float w = 0.35f + 0.65f * (4.0f * luma * (1.0f - luma));
+    float gn = next_unit() * amp * w;
+    out.data[i * 3 + 0] = clamp_u8(r + gn);
+    out.data[i * 3 + 1] = clamp_u8(g + gn);
+    out.data[i * 3 + 2] = clamp_u8(b + gn);
+  }
+  return out;
+}
+
 MaskFrame dilate_mask(const MaskFrame& src, int radius) {
   if (radius <= 0 || src.empty()) return src;
   MaskFrame tmp = src;
@@ -90,8 +303,7 @@ MaskFrame dilate_mask(const MaskFrame& src, int radius) {
     for (int x = 0; x < w; ++x) {
       uint8_t m = 0;
       for (int dx = -radius; dx <= radius; ++dx) {
-        int nx = std::clamp(x + dx, 0, w - 1);
-        m = std::max(m, src.data[static_cast<size_t>(y) * w + nx]);
+        m = std::max(m, src.data[static_cast<size_t>(y) * w + std::clamp(x + dx, 0, w - 1)]);
         if (m == 255) break;
       }
       tmp.data[static_cast<size_t>(y) * w + x] = m;
@@ -101,8 +313,7 @@ MaskFrame dilate_mask(const MaskFrame& src, int radius) {
     for (int x = 0; x < w; ++x) {
       uint8_t m = 0;
       for (int dy = -radius; dy <= radius; ++dy) {
-        int ny = std::clamp(y + dy, 0, h - 1);
-        m = std::max(m, tmp.data[static_cast<size_t>(ny) * w + x]);
+        m = std::max(m, tmp.data[static_cast<size_t>(std::clamp(y + dy, 0, h - 1)) * w + x]);
         if (m == 255) break;
       }
       out.data[static_cast<size_t>(y) * w + x] = m;
@@ -111,7 +322,6 @@ MaskFrame dilate_mask(const MaskFrame& src, int radius) {
   return out;
 }
 
-// Separable box blur for smooth alpha feathering in [0, 1].
 std::vector<float> blur_alpha(const std::vector<float>& src, int w, int h, int radius) {
   if (radius <= 0) return src;
   std::vector<float> tmp(src.size(), 0.0f);
@@ -214,11 +424,25 @@ void RestorerPipeline::unload_all() {
   inp_session_.unload();
   up_session_.unload();
   mask_history_.clear();
+  prev_scene_thumb_ = RgbFrame{};
+  prev_restored_ = RgbFrame{};
 }
 
 void RestorerPipeline::reset_temporal_history() {
   std::lock_guard<std::mutex> lock(mu_);
   mask_history_.clear();
+  prev_scene_thumb_ = RgbFrame{};
+  prev_restored_ = RgbFrame{};
+}
+
+void RestorerPipeline::set_manual_mask(const MaskFrame& mask) {
+  std::lock_guard<std::mutex> lock(mu_);
+  manual_mask_ = mask;
+}
+
+void RestorerPipeline::clear_manual_mask() {
+  std::lock_guard<std::mutex> lock(mu_);
+  manual_mask_ = MaskFrame{};
 }
 
 ModelStatus RestorerPipeline::status() const {
@@ -234,60 +458,78 @@ ModelStatus RestorerPipeline::status() const {
   return st;
 }
 
+bool RestorerPipeline::detect_scene_cut(const RgbFrame& frame, float threshold) {
+  RgbFrame thumb = resize_rgb_bilinear(frame, 64, 36);
+  if (prev_scene_thumb_.empty() || prev_scene_thumb_.data.size() != thumb.data.size()) {
+    prev_scene_thumb_ = std::move(thumb);
+    return false;
+  }
+  double diff_sum = 0.0;
+  for (size_t i = 0; i < thumb.data.size(); ++i) {
+    diff_sum += std::abs(static_cast<int>(thumb.data[i]) - static_cast<int>(prev_scene_thumb_.data[i]));
+  }
+  double mad = diff_sum / static_cast<double>(thumb.data.size());
+  prev_scene_thumb_ = std::move(thumb);
+  return mad >= static_cast<double>(threshold);
+}
+
 MaskFrame RestorerPipeline::run_segmenter(const RgbFrame& frame, const PipelineConfig& cfg) {
   MaskFrame mask;
   mask.width = frame.width;
   mask.height = frame.height;
   mask.data.assign(static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height), 0);
 
-  if (!cfg.enable_segmenter || !seg_session_.is_loaded()) {
-    return mask;
-  }
+  if (cfg.enable_segmenter && seg_session_.is_loaded()) {
+    const int max_dim = std::max(frame.width, frame.height);
+    const float scale = std::min(1.0f, static_cast<float>(cfg.seg_input_size) / static_cast<float>(max_dim));
+    const int nw = std::max(16, (static_cast<int>(frame.width * scale) / 16) * 16);
+    const int nh = std::max(16, (static_cast<int>(frame.height * scale) / 16) * 16);
 
-  const int max_dim = std::max(frame.width, frame.height);
-  const float scale = std::min(1.0f, static_cast<float>(cfg.seg_input_size) / static_cast<float>(max_dim));
-  const int nw = std::max(16, (static_cast<int>(frame.width * scale) / 16) * 16);
-  const int nh = std::max(16, (static_cast<int>(frame.height * scale) / 16) * 16);
-
-  RgbFrame resized = resize_rgb_bilinear(frame, nw, nh);
-  TensorF32 out;
-  std::string err;
-  if (!seg_session_.run({rgb_to_nchw(resized)}, out, err)) {
-    last_error_ = err;
-    return mask;
-  }
-
-  MaskFrame small_mask;
-  small_mask.width = nw;
-  small_mask.height = nh;
-  small_mask.data.resize(static_cast<size_t>(nw) * static_cast<size_t>(nh));
-  for (size_t i = 0; i < small_mask.data.size() && i < out.data.size(); ++i) {
-    small_mask.data[i] = (out.data[i] >= cfg.mask_threshold) ? 255 : 0;
-  }
-
-  mask = resize_mask_nearest(small_mask, frame.width, frame.height);
-  if (cfg.mask_dilate_px > 0) {
-    mask = dilate_mask(mask, cfg.mask_dilate_px);
-  }
-
-  // Sliding temporal mask union to suppress frame-to-frame flicker on video.
-  const int win = std::max(1, cfg.temporal_mask_window);
-  if (win > 1) {
-    if (!mask_history_.empty() &&
-        (mask_history_.back().width != mask.width || mask_history_.back().height != mask.height)) {
-      mask_history_.clear();
-    }
-    mask_history_.push_back(mask);
-    while (static_cast<int>(mask_history_.size()) > win) {
-      mask_history_.pop_front();
-    }
-    MaskFrame merged = mask;
-    for (const auto& prev : mask_history_) {
-      for (size_t i = 0; i < merged.data.size(); ++i) {
-        merged.data[i] = std::max(merged.data[i], prev.data[i]);
+    RgbFrame resized = resize_rgb_bilinear(frame, nw, nh);
+    TensorF32 out;
+    std::string err;
+    if (seg_session_.run({rgb_to_nchw(resized)}, out, err)) {
+      MaskFrame small_mask;
+      small_mask.width = nw;
+      small_mask.height = nh;
+      small_mask.data.resize(static_cast<size_t>(nw) * static_cast<size_t>(nh));
+      for (size_t i = 0; i < small_mask.data.size() && i < out.data.size(); ++i) {
+        small_mask.data[i] = (out.data[i] >= cfg.mask_threshold) ? 255 : 0;
       }
+      mask = resize_mask_nearest(small_mask, frame.width, frame.height);
+      if (cfg.mask_dilate_px > 0) {
+        mask = dilate_mask(mask, cfg.mask_dilate_px);
+      }
+
+      const int win = std::max(1, cfg.temporal_mask_window);
+      if (win > 1) {
+        if (!mask_history_.empty() &&
+            (mask_history_.back().width != mask.width || mask_history_.back().height != mask.height)) {
+          mask_history_.clear();
+        }
+        mask_history_.push_back(mask);
+        while (static_cast<int>(mask_history_.size()) > win) mask_history_.pop_front();
+        MaskFrame merged = mask;
+        for (const auto& prev : mask_history_) {
+          for (size_t i = 0; i < merged.data.size(); ++i) {
+            merged.data[i] = std::max(merged.data[i], prev.data[i]);
+          }
+        }
+        mask = std::move(merged);
+      }
+    } else {
+      last_error_ = err;
     }
-    return merged;
+  }
+
+  // Merge user-painted manual brush mask if present.
+  if (!manual_mask_.empty()) {
+    MaskFrame m = (manual_mask_.width == frame.width && manual_mask_.height == frame.height)
+                      ? manual_mask_
+                      : resize_mask_nearest(manual_mask_, frame.width, frame.height);
+    for (size_t i = 0; i < mask.data.size(); ++i) {
+      mask.data[i] = std::max(mask.data[i], m.data[i]);
+    }
   }
   return mask;
 }
@@ -297,7 +539,6 @@ RgbFrame RestorerPipeline::run_inpainter_roi(const RgbFrame& frame, const MaskFr
     return frame;
   }
 
-  // Find bounding box of active mask pixels.
   int min_x = frame.width, min_y = frame.height, max_x = -1, max_y = -1;
   for (int y = 0; y < frame.height; ++y) {
     for (int x = 0; x < frame.width; ++x) {
@@ -365,7 +606,6 @@ RgbFrame RestorerPipeline::run_inpainter_roi(const RgbFrame& frame, const MaskFr
 
   RgbFrame restored_roi = resize_rgb_bilinear(nchw_to_rgb(out_tensor, frame.pts_ms, frame.frame_index), bw, bh);
 
-  // Feathered alpha blend back into full frame.
   std::vector<float> alpha(static_cast<size_t>(bw) * static_cast<size_t>(bh));
   for (size_t i = 0; i < alpha.size(); ++i) {
     alpha[i] = static_cast<float>(patch_mask.data[i]) / 255.0f;
@@ -441,7 +681,6 @@ RgbFrame RestorerPipeline::run_upscaler_tiled(const RgbFrame& frame, const Pipel
         if (y1 > 0 && y < ramp) wy = std::min(wy, static_cast<float>(y + 1) / static_cast<float>(ramp));
         if (y2 < frame.height && y >= sr_h - ramp)
           wy = std::min(wy, static_cast<float>(sr_h - y) / static_cast<float>(ramp));
-
         const int oy = y1 * scale + y;
         if (oy >= out_h) continue;
 
@@ -450,7 +689,6 @@ RgbFrame RestorerPipeline::run_upscaler_tiled(const RgbFrame& frame, const Pipel
           if (x1 > 0 && x < ramp) wx = std::min(wx, static_cast<float>(x + 1) / static_cast<float>(ramp));
           if (x2 < frame.width && x >= sr_w - ramp)
             wx = std::min(wx, static_cast<float>(sr_w - x) / static_cast<float>(ramp));
-
           const int ox = x1 * scale + x;
           if (ox >= out_w) continue;
 
@@ -484,6 +722,37 @@ RgbFrame RestorerPipeline::run_upscaler_tiled(const RgbFrame& frame, const Pipel
   return out;
 }
 
+RgbFrame RestorerPipeline::apply_temporal_lock(const RgbFrame& /*orig*/, const RgbFrame& restored, float blend) {
+  float b = std::clamp(blend, 0.0f, 0.65f);
+  if (b <= 0.01f) {
+    prev_restored_ = RgbFrame{};
+    return restored;
+  }
+  if (prev_restored_.empty() || prev_restored_.width != restored.width || prev_restored_.height != restored.height) {
+    prev_restored_ = restored;
+    return restored;
+  }
+
+  // Motion-gated temporal texture lock: suppresses fine texture shimmer on static/slow regions
+  // without ghosting moving edges.
+  RgbFrame out = restored;
+  const size_t n = out.data.size() / 3;
+  for (size_t i = 0; i < n; ++i) {
+    float dr = static_cast<float>(restored.data[i * 3 + 0]) - static_cast<float>(prev_restored_.data[i * 3 + 0]);
+    float dg = static_cast<float>(restored.data[i * 3 + 1]) - static_cast<float>(prev_restored_.data[i * 3 + 1]);
+    float db = static_cast<float>(restored.data[i * 3 + 2]) - static_cast<float>(prev_restored_.data[i * 3 + 2]);
+    float diff = (std::abs(dr) + std::abs(dg) + std::abs(db)) / 3.0f;
+    float stability = std::exp(-(diff * diff) / (2.0f * 14.0f * 14.0f));
+    float a = b * stability;
+    for (int c = 0; c < 3; ++c) {
+      float v = prev_restored_.data[i * 3 + c] * a + restored.data[i * 3 + c] * (1.0f - a);
+      out.data[i * 3 + c] = clamp_u8(v);
+    }
+  }
+  prev_restored_ = out;
+  return out;
+}
+
 ProcessedFrame RestorerPipeline::process_frame(const RgbFrame& input, const PipelineConfig& cfg) {
   std::lock_guard<std::mutex> lock(mu_);
   ProcessedFrame result;
@@ -491,18 +760,44 @@ ProcessedFrame RestorerPipeline::process_frame(const RgbFrame& input, const Pipe
 
   auto t_all = Clock::now();
 
+  // Automatic scene cut detection resets temporal mask union & temporal texture lock cleanly.
+  if (cfg.scene_cut_threshold > 0.0f && detect_scene_cut(input, cfg.scene_cut_threshold)) {
+    mask_history_.clear();
+    prev_restored_ = RgbFrame{};
+  }
+
+  // Stage 0: Pre-processing (de-interlace + de-artifact)
+  RgbFrame pre = input;
+  if (cfg.deinterlace) pre = deinterlace_rgb(pre);
+  if (cfg.deartifact_strength > 0.01f) pre = deartifact_rgb(pre, cfg.deartifact_strength);
+
+  // Stage 1: Segmenter + Manual Brush Mask
   auto t1 = Clock::now();
-  result.mask = run_segmenter(input, cfg);
+  result.mask = run_segmenter(pre, cfg);
   result.timings.segment_ms = elapsed_ms(t1);
 
+  // Stage 2: ROI Inpainting
   auto t2 = Clock::now();
-  RgbFrame inpainted = run_inpainter_roi(input, result.mask, cfg);
+  RgbFrame inpainted = run_inpainter_roi(pre, result.mask, cfg);
   result.timings.inpaint_ms = elapsed_ms(t2);
 
+  // Stage 3: Tiled Upscaling
   auto t3 = Clock::now();
-  result.restored = run_upscaler_tiled(inpainted, cfg);
+  RgbFrame upscaled = run_upscaler_tiled(inpainted, cfg);
   result.timings.upscale_ms = elapsed_ms(t3);
 
+  // Stage 4: Temporal Lock + Color Fix + Organic Film Grain
+  RgbFrame polished = apply_temporal_lock(input, upscaled, cfg.temporal_lock_blend);
+  if (cfg.color_fix == ColorFixMode::Wavelet) {
+    polished = wavelet_color_fix_rgb(polished, input);
+  } else if (cfg.color_fix == ColorFixMode::Reinhard) {
+    polished = reinhard_color_fix_rgb(polished, input);
+  }
+  if (cfg.grain_strength > 0.002f) {
+    polished = apply_film_grain_rgb(polished, cfg.grain_strength, input.frame_index + 1);
+  }
+
+  result.restored = std::move(polished);
   result.timings.total_ms = elapsed_ms(t_all);
   return result;
 }

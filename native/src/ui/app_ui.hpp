@@ -3,6 +3,7 @@
 #include <SDL_opengl.h>
 #include <array>
 #include <string>
+#include <vector>
 
 #include "core/config.hpp"
 #include "core/frame.hpp"
@@ -21,6 +22,7 @@ class AppUI {
 
  private:
   void update_textures(const ProcessedFrame& pf);
+  void paint_brush_at(int cx, int cy, int radius, uint8_t value);
   void render_top_bar(const EngineTelemetry& tele);
   void render_viewport(const EngineTelemetry& tele);
   void render_sidebar(const EngineTelemetry& tele);
@@ -45,11 +47,18 @@ class AppUI {
   int rest_w_ = 0, rest_h_ = 0;
   int mask_w_ = 0, mask_h_ = 0;
 
-  // Viewport state
+  // Viewport state & Interactive Brush Masking
   int view_mode_ = 0;  // 0=Split Wipe, 1=Restored, 2=Original, 3=Side-by-Side
   float split_pos_ = 0.5f;
   bool show_mask_overlay_ = false;
-  bool dragging_split_ = false;
+  bool brush_mode_ = false;
+  int brush_radius_ = 18;
+  bool brush_dirty_ = false;
+  MaskFrame manual_mask_;
+
+  // In-app Batch Queue
+  std::vector<std::string> batch_queue_;
+  int batch_cursor_ = 0;
 
   ProcessedFrame last_processed_;
   StageTimingsMs last_timings_;

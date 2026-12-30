@@ -1,25 +1,45 @@
-"""Chunked FFmpeg streaming video pipeline with pass-by-pass 16 GB ROCm VRAM offloading.
+"""Scene-aware, crash-resilient video restoration & upscaling pipeline for 16 GB ROCm VRAM.
 
-Streams raw RGB24 frames in fixed-size RAM chunks (default 60 frames), runs:
-  Pass 1: Segmenter -> temporal mask union (eliminates frame-to-frame mask flicker) -> unload
-  Pass 2: ROI Inpainter -> unload
-  Pass 3: Tiled Upscaler -> write directly to FFmpeg encoder stdin -> unload
-and muxes the original audio track losslessly (`-c:a copy`).
+Supports:
+- Automated hard-cut scene detection (PySceneDetect / HSV fallback) so temporal locking
+  and optical-flow interpolation never smear across scene boundaries.
+- Crash-resilient atomic PNG frame checkpointing on disk (resume from last completed frame).
+- Pass-by-pass GPU offloading across Segmenter -> ProPainter/FFC Inpaint -> Spandrel/Compact
+  Tiled Upscaler -> ControlNet Tile -> FaceDetailer -> Temporal Consistency Lock ->
+  Wavelet/Reinhard Color Fix + Film Grain -> RIFE/Optical-Flow Frame Interpolation.
+- Native VAAPI (`h264_vaapi` / `hevc_vaapi`) or `libx264` final encode with lossless audio copy.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 from tqdm import tqdm
 
 from media_restorer.config import AppConfig
+from media_restorer.pipeline.generative import (
+    ControlNetTileStage,
+    FaceDetailerStage,
+    ProPainterVideoAdapter,
+    SDXLInpaintStage,
+)
+from media_restorer.pipeline.postprocessing import postprocess_frame
+from media_restorer.pipeline.preprocessing import preprocess_frame
 from media_restorer.pipeline.stages import InpainterStage, SegmenterStage, UpscalerStage
+from media_restorer.pipeline.video_temporal import (
+    FrameInterpolator,
+    SceneRange,
+    TemporalConsistencyLocker,
+    detect_video_scenes,
+)
 from media_restorer.utils.device import describe_device, resolve_device, resolve_dtype
 from media_restorer.utils.image_ops import temporal_smooth_masks
 
@@ -31,8 +51,17 @@ class VideoMetadata:
     width: int
     height: int
     fps_str: str
+    fps_float: float
     frame_count: int | None
     has_audio: bool
+
+
+def _parse_fps(fps_str: str) -> float:
+    if "/" in fps_str:
+        a, b = fps_str.split("/", 1)
+        denom = float(b) if float(b) != 0 else 1.0
+        return float(a) / denom
+    return float(fps_str)
 
 
 def probe_video(path: Path) -> VideoMetadata:
@@ -40,16 +69,7 @@ def probe_video(path: Path) -> VideoMetadata:
     if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
         raise RuntimeError("Both 'ffmpeg' and 'ffprobe' must be installed and on PATH.")
 
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_streams",
-        "-show_format",
-        "-of",
-        "json",
-        str(path),
-    ]
+    cmd = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
     proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
     info = json.loads(proc.stdout)
 
@@ -68,21 +88,125 @@ def probe_video(path: Path) -> VideoMetadata:
         width=width,
         height=height,
         fps_str=fps_str,
+        fps_float=_parse_fps(fps_str),
         frame_count=frame_count,
         has_audio=has_audio,
     )
 
 
-def _read_chunk(proc: subprocess.Popen, frame_bytes: int, h: int, w: int, max_frames: int) -> list[np.ndarray]:
-    frames: list[np.ndarray] = []
-    assert proc.stdout is not None
-    for _ in range(max_frames):
-        raw = proc.stdout.read(frame_bytes)
-        if len(raw) < frame_bytes:
-            break
-        frame = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)).copy()
-        frames.append(frame)
-    return frames
+def _atomic_write_png(path: Path, rgb: np.ndarray) -> None:
+    tmp = path.with_suffix(".tmp.png")
+    ok = cv2.imwrite(str(tmp), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    if not ok:
+        raise RuntimeError(f"Failed to write frame checkpoint: {path}")
+    os.replace(tmp, path)
+
+
+def _process_chunk_stages(
+    raw_chunk: list[np.ndarray],
+    cfg: AppConfig,
+    device,
+    dtype,
+    locker: TemporalConsistencyLocker,
+    seed_offset: int,
+) -> list[np.ndarray]:
+    """Run all configured stages on a chunk of frames from a single scene with VRAM offloading."""
+    orig_chunk = [f.copy() for f in raw_chunk]
+    work = [preprocess_frame(f, cfg.preprocess) for f in raw_chunk]
+
+    # Pass 1: Segmentation + temporal mask smoothing
+    if cfg.segmenter.enabled:
+        with SegmenterStage(cfg.segmenter, device, dtype) as seg:
+            masks = [seg.predict_mask(f) for f in work]
+        masks = temporal_smooth_masks(masks, window=cfg.video.temporal_mask_window)
+    else:
+        masks = [np.zeros(f.shape[:2], dtype=np.uint8) for f in work]
+
+    # Pass 2: Inpainting (ProPainter for video -> SDXL -> FFCInpainter)
+    if cfg.inpainter.enabled and any(m.any() for m in masks):
+        inpainted = None
+        if cfg.inpainter.backend == "propainter":
+            adapter = ProPainterVideoAdapter(cfg.inpainter)
+            inpainted = adapter.inpaint_scene(work, masks)
+        if inpainted is not None:
+            work = inpainted
+        elif cfg.inpainter.backend == "sdxl" and cfg.inpainter.sdxl_model_path:
+            with SDXLInpaintStage(cfg.inpainter, cfg.runtime, device, dtype) as sdxl:
+                work = [sdxl.inpaint_frame(f, m) if m.any() else f for f, m in zip(work, masks)]
+        else:
+            with InpainterStage(cfg.inpainter, device, dtype) as inp_s:
+                work = [inp_s.inpaint_frame(f, m) if m.any() else f for f, m in zip(work, masks)]
+
+    # Pass 3: Tiled Upscaling (Spandrel ESRGAN/SwinIR/HAT/DAT/SPAN or CompactSPANUpscaler)
+    if cfg.upscaler.enabled:
+        with UpscalerStage(cfg.upscaler, device, dtype) as up:
+            work = [up.upscale_frame(f) for f in work]
+
+    # Pass 4: Optional ControlNet Tile detail hallucination pass
+    if cfg.generative.enabled and cfg.generative.creativity > 0.01:
+        with ControlNetTileStage(cfg.generative, cfg.runtime, device, dtype) as cn:
+            work = [cn.refine_frame(f) for f in work]
+
+    # Pass 5: Optional Face / Anatomy Detailer
+    if cfg.face_detailer.enabled:
+        with FaceDetailerStage(cfg.face_detailer, device) as fd:
+            work = [fd.restore_frame(f) for f in work]
+
+    # Pass 6: Temporal Consistency Locking + Color/Grain Matching
+    final_frames: list[np.ndarray] = []
+    for i, (orig_f, rest_f) in enumerate(zip(orig_chunk, work)):
+        locked = locker.apply(orig_f, rest_f)
+        polished = postprocess_frame(locked, orig_f, cfg.postprocess, frame_seed=cfg.runtime.seed + seed_offset + i)
+        final_frames.append(polished)
+
+    return final_frames
+
+
+def _encode_png_sequence(
+    frames_dir: Path,
+    orig_video: Path,
+    output_path: Path,
+    out_fps: float,
+    has_audio: bool,
+    cfg: AppConfig,
+) -> None:
+    is_vaapi = cfg.video.codec.endswith("_vaapi")
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    if is_vaapi:
+        cmd += ["-vaapi_device", "/dev/dri/renderD128"]
+    cmd += [
+        "-framerate",
+        f"{out_fps:.6f}",
+        "-i",
+        str(frames_dir / "frame_%08d.png"),
+    ]
+    if has_audio:
+        cmd += ["-i", str(orig_video), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+
+    if is_vaapi:
+        cmd += [
+            "-vf",
+            "format=nv12,hwupload",
+            "-c:v",
+            cfg.video.codec,
+            "-qp",
+            str(cfg.video.crf),
+            str(output_path),
+        ]
+    else:
+        cmd += [
+            "-c:v",
+            cfg.video.codec,
+            "-crf",
+            str(cfg.video.crf),
+            "-pix_fmt",
+            cfg.video.pix_fmt,
+            str(output_path),
+        ]
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg encode failed ({cfg.video.codec}): {proc.stderr[-400:]}")
 
 
 def process_video(
@@ -90,7 +214,7 @@ def process_video(
     output_path: str | Path,
     cfg: AppConfig,
 ) -> Path:
-    """Restore and upscale a video file in VRAM-safe streaming chunks."""
+    """Restore, temporally lock, optionally interpolate, and upscale a video with crash recovery."""
     inp = Path(input_path)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -99,129 +223,115 @@ def process_video(
     device = resolve_device(cfg.runtime.device)
     dtype = resolve_dtype(cfg.runtime.dtype, device)
     print(
-        f"[VideoPipeline] {inp.name}: {meta.width}x{meta.height} @ {meta.fps_str} fps "
+        f"[VideoPipeline] {inp.name}: {meta.width}x{meta.height} @ {meta.fps_float:.2f} fps "
         f"(audio={meta.has_audio}) on {describe_device(device)} ({dtype})"
     )
 
-    # Determine actual upscale factor up front so FFmpeg encoder dimensions are exact.
-    if cfg.upscaler.enabled:
-        with UpscalerStage(cfg.upscaler, device, dtype) as probe_up:
-            scale = probe_up.scale
-    else:
-        scale = 1
+    # 1. Automated Scene Detection so optical flow & temporal locks reset at hard cuts.
+    scenes: list[SceneRange] = []
+    if cfg.temporal.scene_detection:
+        scenes = detect_video_scenes(inp, threshold=cfg.temporal.scene_threshold)
+        print(f"[VideoPipeline] Detected {len(scenes)} scene(s)")
 
-    out_w = meta.width * scale
-    out_h = meta.height * scale
-    frame_bytes = meta.width * meta.height * 3
+    # Deterministic crash-recovery cache folder keyed to input filename + size.
+    key = hashlib.sha1(f"{inp.resolve()}:{inp.stat().st_size}".encode("utf-8")).hexdigest()[:10]
+    cache_root = Path(cfg.video.work_dir) / f"{inp.stem}_{key}"
+    frames_dir = cache_root / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
 
-    decode_cmd = [
-        "ffmpeg",
-        "-v",
-        "error",
-        "-i",
-        str(inp),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
-    ]
+    cap = cv2.VideoCapture(str(inp))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {inp}")
 
-    is_vaapi = cfg.video.codec.endswith("_vaapi")
-    encode_cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-    ]
-    if is_vaapi:
-        encode_cmd += ["-vaapi_device", "/dev/dri/renderD128"]
-    encode_cmd += [
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{out_w}x{out_h}",
-        "-r",
-        meta.fps_str,
-        "-i",
-        "-",
-    ]
-    if meta.has_audio:
-        encode_cmd += ["-i", str(inp), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+    total_frames = meta.frame_count or int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    if not scenes:
+        scenes = [SceneRange(0, total_frames if total_frames > 0 else 10**9)]
 
-    if is_vaapi:
-        encode_cmd += [
-            "-vf",
-            "format=nv12,hwupload",
-            "-c:v",
-            cfg.video.codec,
-            "-qp",
-            str(cfg.video.crf),
-            str(out),
-        ]
-    else:
-        encode_cmd += [
-            "-c:v",
-            cfg.video.codec,
-            "-crf",
-            str(cfg.video.crf),
-            "-pix_fmt",
-            cfg.video.pix_fmt,
-            str(out),
-        ]
+    locker = TemporalConsistencyLocker(cfg.temporal)
+    interpolator = FrameInterpolator(cfg.interpolation)
+    mult = max(2, int(cfg.interpolation.multiplier)) if cfg.interpolation.enabled else 1
 
-    decoder = subprocess.Popen(decode_cmd, stdout=subprocess.PIPE)
-    encoder = subprocess.Popen(encode_cmd, stdin=subprocess.PIPE)
-    assert encoder.stdin is not None
+    out_frame_idx = 0
+    pbar = tqdm(total=total_frames if total_frames > 0 else None, desc="Restoring video", unit="frame")
 
-    pbar = tqdm(total=meta.frame_count, desc="Video frames", unit="frame")
     try:
-        while True:
-            chunk = _read_chunk(decoder, frame_bytes, meta.height, meta.width, cfg.video.chunk_size)
-            if not chunk:
-                break
+        for scene in scenes:
+            # Hard cut boundary: reset temporal memory and optical-flow state cleanly.
+            locker.reset()
+            prev_tail_frame: np.ndarray | None = None
+            cur_idx = scene.start_frame
+            cap.set(cv2.CAP_PROP_POS_FRAMES, cur_idx)
 
-            # Pass 1: Detect masks + temporal union smoothing
-            if cfg.segmenter.enabled:
-                with SegmenterStage(cfg.segmenter, device, dtype) as seg:
-                    masks = [seg.predict_mask(f) for f in chunk]
-                masks = temporal_smooth_masks(masks, window=cfg.video.temporal_mask_window)
-            else:
-                masks = [np.zeros((meta.height, meta.width), dtype=np.uint8) for _ in chunk]
+            while cur_idx < scene.end_frame:
+                chunk_target = min(cfg.video.chunk_size, scene.end_frame - cur_idx)
 
-            # Pass 2: ROI Inpainting (only frames with non-empty masks do GPU work)
-            if cfg.inpainter.enabled:
-                with InpainterStage(cfg.inpainter, device, dtype) as inp_stage:
-                    for i in range(len(chunk)):
-                        if masks[i].any():
-                            chunk[i] = inp_stage.inpaint_frame(chunk[i], masks[i])
+                # Crash recovery: check if all output PNGs for this chunk already exist on disk.
+                expected_out_count = chunk_target * mult
+                if (
+                    cfg.video.crash_recovery
+                    and chunk_target > 0
+                    and all((frames_dir / f"frame_{out_frame_idx + k:08d}.png").is_file() for k in range(expected_out_count))
+                ):
+                    last_saved = cv2.imread(
+                        str(frames_dir / f"frame_{out_frame_idx + expected_out_count - 1:08d}.png"),
+                        cv2.IMREAD_COLOR,
+                    )
+                    if last_saved is not None:
+                        prev_tail_frame = cv2.cvtColor(last_saved, cv2.COLOR_BGR2RGB)
+                    cur_idx += chunk_target
+                    out_frame_idx += expected_out_count
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, cur_idx)
+                    pbar.update(chunk_target)
+                    continue
 
-            # Pass 3: Tiled Upscaling & direct pipe write
-            if cfg.upscaler.enabled:
-                with UpscalerStage(cfg.upscaler, device, dtype) as up_stage:
-                    for frame in chunk:
-                        up_frame = up_stage.upscale_frame(frame)
-                        encoder.stdin.write(np.ascontiguousarray(up_frame).tobytes())
-                        pbar.update(1)
-            else:
-                for frame in chunk:
-                    encoder.stdin.write(np.ascontiguousarray(frame).tobytes())
-                    pbar.update(1)
+                raw_chunk: list[np.ndarray] = []
+                for _ in range(chunk_target):
+                    ok, bgr = cap.read()
+                    if not ok:
+                        break
+                    raw_chunk.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
-            del chunk, masks
+                if not raw_chunk:
+                    break
+
+                restored_chunk = _process_chunk_stages(
+                    raw_chunk, cfg, device, dtype, locker, seed_offset=cur_idx
+                )
+
+                # Optional frame interpolation inside scene boundaries.
+                if cfg.interpolation.enabled and mult > 1:
+                    seq_to_write: list[np.ndarray] = []
+                    for f_curr in restored_chunk:
+                        if prev_tail_frame is not None:
+                            for step in range(1, mult):
+                                seq_to_write.append(
+                                    interpolator.interpolate_pair(prev_tail_frame, f_curr, t=step / float(mult))
+                                )
+                        seq_to_write.append(f_curr)
+                        prev_tail_frame = f_curr
+                else:
+                    seq_to_write = restored_chunk
+                    prev_tail_frame = restored_chunk[-1]
+
+                for frame_out in seq_to_write:
+                    _atomic_write_png(frames_dir / f"frame_{out_frame_idx:08d}.png", frame_out)
+                    out_frame_idx += 1
+
+                cur_idx += len(raw_chunk)
+                pbar.update(len(raw_chunk))
+                del raw_chunk, restored_chunk, seq_to_write
     finally:
         pbar.close()
-        if encoder.stdin:
-            encoder.stdin.close()
-        if decoder.stdout:
-            decoder.stdout.close()
-        dec_rc = decoder.wait()
-        enc_rc = encoder.wait()
+        cap.release()
 
-    if dec_rc != 0:
-        raise RuntimeError(f"FFmpeg decoder exited with code {dec_rc}")
-    if enc_rc != 0:
-        raise RuntimeError(f"FFmpeg encoder exited with code {enc_rc}")
+    if out_frame_idx == 0:
+        raise RuntimeError(f"No frames were produced for {inp}")
+
+    out_fps = meta.fps_float * float(mult)
+    print(f"[VideoPipeline] Encoding {out_frame_idx} frame(s) at {out_fps:.2f} fps -> {out}")
+    _encode_png_sequence(frames_dir, inp, out, out_fps, meta.has_audio, cfg)
+
+    if not cfg.video.keep_frame_cache:
+        shutil.rmtree(cache_root, ignore_errors=True)
+
     return out

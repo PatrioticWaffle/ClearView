@@ -2,15 +2,26 @@
 # Sized for 16 GB total unified DDR5 memory shared between OS, CPU buffers, and iGPU tensors.
 
 runtime:
-  device: "auto"            # Detects ROCm GPU via PyTorch's cuda API
-  dtype: "bfloat16"         # RDNA3 (gfx1103) supports bfloat16; fallback to "float16" if needed
-  num_workers: 1            # Minimal DataLoader worker RAM overhead on 16 GB shared memory
+  device: "auto"
+  dtype: "bfloat16"
+  num_workers: 1
   seed: 42
+  offline_only: true
+  offload_between_stages: true
+
+preprocess:
+  deinterlace: false            # Enable for interlaced DVD/TV captures
+  deartifact_strength: 0.0      # 0.25-0.55 cleans heavy JPEG/H.264 macroblocking before upscaling
+
+postprocess:
+  color_fix: "wavelet"          # "none" | "wavelet" | "reinhard"
+  grain_strength: 0.0           # 0.03-0.08 adds organic film grain over smooth AI outputs
+  grain_size: 1.0
 
 segmenter:
   enabled: true
   weights: null
-  base_channels: 24         # Leaner than desktop (32) for faster 12-CU iGPU inference/training
+  base_channels: 24
   input_size: 512
   threshold: 0.45
   dilate_px: 8
@@ -18,10 +29,14 @@ segmenter:
 
 inpainter:
   enabled: true
+  backend: "ffc"                # "ffc" (fast/custom) | "sdxl" (local SDXL-Inpaint) | "propainter" (video)
   weights: null
-  base_channels: 32         # Lighter FFC-UNet tuned for 12 CUs + unified RAM
+  sdxl_model_path: null         # Local folder or checkpoint for offline SDXL-Inpaint
+  propainter_root: null         # Optional local ProPainter checkout
+  base_channels: 32
   num_ffc_blocks: 4
-  roi_size: 384             # 384x384 ROI crops run ~1.8x faster than 512x512 on iGPU
+  onnx_safe: true
+  roi_size: 384
   roi_pad: 64
   feather_px: 13
   preserve_mosaic_hint: true
@@ -30,21 +45,59 @@ upscaler:
   enabled: true
   scale: 4
   weights: null
-  spandrel_weights: null    # Recommend lightweight SPAN or Real-ESRGAN-compact weights on 780M
+  spandrel_weights: null        # Any ESRGAN, SwinIR, HAT, DAT, or SPAN .pth/.safetensors file
   num_channels: 32
   num_blocks: 4
-  tile_size: 256            # Safe for 16 GB total unified RAM (keeps peak VRAM/GTT very low)
+  tile_size: 256
   tile_overlap: 24
 
+generative:
+  enabled: false
+  creativity: 0.25              # Denoise slider: 0.1-0.2 faithful | 0.4-0.6 generative texture hallucination
+  base_model_path: null         # Local SDXL / SD1.5 model directory
+  controlnet_tile_path: null    # Local ControlNet Tile directory
+  steps: 16
+  guidance_scale: 5.5
+  controlnet_scale: 0.75
+  tile_size: 512
+  tile_overlap: 48
+
+face_detailer:
+  enabled: false
+  backend: "auto"               # "auto" | "codeformer" | "gfpgan" | "yolo_crop"
+  fidelity_weight: 0.7          # 0.0 = max restoration, 1.0 = max identity fidelity
+  codeformer_weights: null
+  gfpgan_weights: null
+  yolo_weights: null            # Optional YOLO face/hand detector .pt (ADetailer-style)
+  yolo_conf: 0.35
+  crop_size: 512
+  crop_pad: 48
+
+temporal:
+  scene_detection: true         # Splits video at hard cuts before optical flow & temporal locking
+  scene_threshold: 27.0
+  temporal_lock: false          # Bidirectional optical-flow texture lock (stops shimmer/flicker)
+  temporal_blend: 0.35
+  flow_occlusion_thresh: 2.5
+
+interpolation:
+  enabled: false
+  multiplier: 2                 # 2x FPS (e.g. 24->48 or 30->60 fps)
+  backend: "auto"               # "auto" (RIFE if rife_weights set, else DIS optical flow)
+  rife_weights: null
+
 video:
-  chunk_size: 10            # Small RAM chunk (~60 MB at 1080p) so OS + iGPU stay well under 16 GB
+  chunk_size: 10
   temporal_mask_window: 3
   crf: 20
-  codec: "h264_vaapi"       # Uses Radeon 780M VCN 4.0 hardware encoder; switch to "libx264" if VAAPI unavailable
+  codec: "h264_vaapi"
   pix_fmt: "yuv420p"
+  crash_recovery: true          # Saves restored frames as PNGs on disk so crashes resume cleanly
+  work_dir: "outputs/work_cache"
+  keep_frame_cache: false
 
 degradation:
-  domain: "hybrid"          # 2D animations + real images
+  domain: "hybrid"
   patch_size: 384
   mosaic_prob: 0.45
   bar_prob: 0.25
@@ -61,27 +114,6 @@ degradation:
   noise_prob: 0.50
 
 training:
-  segmenter:
-    epochs: 35
-    batch_size: 6
-    grad_accum: 3
-    lr: 3.0e-4
-    save_every: 5
-  inpainter:
-    epochs: 60
-    batch_size: 2
-    grad_accum: 8           # Effective batch size 16 safely inside 16 GB unified DDR5
-    lr_g: 2.0e-4
-    lr_d: 1.0e-4
-    gan_weight: 0.05
-    lpips_weight: 0.2
-    save_every: 5
-  upscaler:
-    psnr_epochs: 25
-    gan_epochs: 25
-    lr_patch_size: 96       # 96 LR -> 384 HR at 4x
-    batch_size: 4
-    grad_accum: 4
-    lr_g: 2.0e-4
-    lr_d: 1.0e-4
-    save_every: 5
+  segmenter: { epochs: 35, batch_size: 6, grad_accum: 3, lr: 3.0e-4, save_every: 5 }
+  inpainter: { epochs: 60, batch_size: 2, grad_accum: 8, lr_g: 2.0e-4, lr_d: 1.0e-4, gan_weight: 0.05, lpips_weight: 0.2, save_every: 5 }
+  upscaler:  { psnr_epochs: 25, gan_epochs: 25, lr_patch_size: 96, batch_size: 4, grad_accum: 4, lr_g: 2.0e-4, lr_d: 1.0e-4, save_every: 5 }

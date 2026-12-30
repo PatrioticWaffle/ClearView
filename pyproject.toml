@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-media-restorer"
-version = "0.1.0"
-description = "ROCm-optimized (16 GB VRAM) image and video occlusion removal, inpainting, and super-resolution pipeline with custom trainable models."
+version = "0.2.0"
+description = "ClearView: ROCm-optimized image/video restoration, generative upscaling, temporal locking, and native C++20 streaming app."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -17,16 +17,30 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Install PyTorch for ROCm separately using the official ROCm wheel index (see README.md).
+# Install PyTorch for ROCm separately using AMD's official ROCm wheel index (see README.md).
 ml = [
     "spandrel>=0.4.0",
     "lpips>=0.1.4",
+    "scenedetect>=0.6.4",
 ]
 diffusion = [
     "diffusers>=0.30.0",
     "transformers>=4.44.0",
     "accelerate>=0.33.0",
     "safetensors>=0.4.3",
+]
+detailers = [
+    "ultralytics>=8.2.0",
+]
+all = [
+    "spandrel>=0.4.0",
+    "lpips>=0.1.4",
+    "scenedetect>=0.6.4",
+    "diffusers>=0.30.0",
+    "transformers>=4.44.0",
+    "accelerate>=0.33.0",
+    "safetensors>=0.4.3",
+    "ultralytics>=8.2.0",
 ]
 dev = [
     "pytest>=8.0.0",

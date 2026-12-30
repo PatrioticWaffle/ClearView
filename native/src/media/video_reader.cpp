@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "core/paths.hpp"
+
 extern "C" {
 #include <libavutil/imgutils.h>
 }
@@ -43,12 +45,25 @@ AVPixelFormat get_vaapi_format(AVCodecContext* /*ctx*/, const AVPixelFormat* pix
   return pix_fmts[0];
 }
 
+AVPixelFormat get_cuda_format(AVCodecContext* /*ctx*/, const AVPixelFormat* pix_fmts) {
+  for (const AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+    if (*p == AV_PIX_FMT_CUDA) return *p;
+  }
+  return pix_fmts[0];
+}
+
 }  // namespace
 
 VideoReader::~VideoReader() { close(); }
 
-bool VideoReader::open(const std::string& uri, bool try_vaapi_decode, std::string& out_error) {
+bool VideoReader::open(const std::string& raw_uri, bool try_hw_decode, std::string& out_error) {
   close();
+  const std::string uri = is_network_uri(raw_uri) ? raw_uri : normalize_media_uri(raw_uri);
+  if (uri.empty()) {
+    out_error = "Please enter an image, video, or stream path/URL.";
+    return false;
+  }
+
   info_ = MediaInfo{};
   info_.uri = uri;
   info_.is_live_stream = is_network_uri(uri);
@@ -68,7 +83,7 @@ bool VideoReader::open(const std::string& uri, bool try_vaapi_decode, std::strin
   if (rc < 0) {
     char buf[256];
     av_strerror(rc, buf, sizeof(buf));
-    out_error = std::string("Failed to open input: ") + buf;
+    out_error = std::string("Failed to open '") + uri + "': " + buf;
     close();
     return false;
   }
@@ -102,9 +117,13 @@ bool VideoReader::open(const std::string& uri, bool try_vaapi_decode, std::strin
     return false;
   }
 
-  // Optional VAAPI hardware decode on Linux (Radeon 780M VCN 4.0).
-  if (try_vaapi_decode && !info_.is_still_image) {
-    if (av_hwdevice_ctx_create(&hw_device_ctx_, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", nullptr, 0) == 0) {
+  // Optional GPU hardware decode: try NVIDIA NVDEC (CUDA) first, then AMD/Intel VAAPI.
+  if (try_hw_decode && !info_.is_still_image) {
+    if (av_hwdevice_ctx_create(&hw_device_ctx_, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0) == 0) {
+      codec_ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
+      codec_ctx_->get_format = get_cuda_format;
+      info_.hw_vaapi_active = true;
+    } else if (av_hwdevice_ctx_create(&hw_device_ctx_, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", nullptr, 0) == 0) {
       codec_ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
       codec_ctx_->get_format = get_vaapi_format;
       info_.hw_vaapi_active = true;
@@ -113,7 +132,6 @@ bool VideoReader::open(const std::string& uri, bool try_vaapi_decode, std::strin
 
   codec_ctx_->thread_count = 0;  // Auto threads
   if (avcodec_open2(codec_ctx_, decoder, nullptr) < 0) {
-    // Retry without VAAPI if hw open failed.
     if (info_.hw_vaapi_active) {
       av_buffer_unref(&codec_ctx_->hw_device_ctx);
       av_buffer_unref(&hw_device_ctx_);
@@ -174,7 +192,7 @@ void VideoReader::close() {
 
 bool VideoReader::decode_and_convert(AVFrame* decoded, RgbFrame& out_frame) {
   AVFrame* src = decoded;
-  if (decoded->format == AV_PIX_FMT_VAAPI) {
+  if (decoded->format == AV_PIX_FMT_VAAPI || decoded->format == AV_PIX_FMT_CUDA) {
     av_frame_unref(sw_frame_);
     if (av_hwframe_transfer_data(sw_frame_, decoded, 0) < 0) {
       return false;

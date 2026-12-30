@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export ClearView PyTorch models (or Spandrel upscalers) to ONNX for the native C++ app."""
+"""Export ClearView PyTorch models (or Spandrel upscalers) to single-file dynamic ONNX for ClearView Native."""
 
 from __future__ import annotations
 
@@ -50,10 +50,9 @@ def _export(
     dynamic_axes: dict[str, dict[int, str]],
     opset: int = 17,
     fp16: bool = False,
+    weight_note: str = "",
 ) -> None:
-    import importlib.util
-
-    # Tracing FP16 on CPU fails for several PyTorch ops (e.g. bicubic/GroupNorm); trace on ROCm GPU when available.
+    # Trace FP16 on CUDA/ROCm GPU when available; fall back cleanly to FP32 on CPU if any op lacks Half support.
     device = torch.device("cuda") if (fp16 and torch.cuda.is_available()) else torch.device("cpu")
     module = module.eval().to(device)
     args = tuple(a.to(device) for a in args)
@@ -72,26 +71,43 @@ def _export(
             actual_fp16 = False
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    has_onnxscript = importlib.util.find_spec("onnxscript") is not None
+    # Remove any stale split external data file from previous Dynamo exports.
+    stale_data = Path(str(out_path) + ".data")
+    if stale_data.exists():
+        stale_data.unlink()
+
+    # Force legacy TorchScript ONNX exporter (`dynamo=False`) so `dynamic_axes` produces genuine
+    # dynamic (H, W) shapes in a self-contained single `.onnx` file compatible with TensorRT/CUDA/ROCm/CPU.
     export_kwargs: dict = {
         "input_names": input_names,
         "output_names": output_names,
         "dynamic_axes": dynamic_axes,
         "opset_version": opset,
         "do_constant_folding": True,
+        "dynamo": False,
     }
-    if not has_onnxscript:
-        # Use legacy TorchScript exporter when onnxscript is not installed.
-        export_kwargs["dynamo"] = False
 
     with torch.inference_mode():
         try:
             torch.onnx.export(module, args, str(out_path), **export_kwargs)
         except TypeError:
-            # Older PyTorch versions do not accept the dynamo kwarg.
+            # Older PyTorch versions (<2.5) do not accept the `dynamo` kwarg.
             export_kwargs.pop("dynamo", None)
             torch.onnx.export(module, args, str(out_path), **export_kwargs)
-    print(f"Exported -> {out_path} ({'fp16' if actual_fp16 else 'fp32'}, opset={opset}, device={device.type})")
+
+    # Inline external data if onnx chose to spill large weights (>2GB check or custom exporter behavior).
+    if stale_data.exists():
+        try:
+            import onnx  # type: ignore
+
+            model_proto = onnx.load(str(out_path), load_external_data=True)
+            onnx.save_model(model_proto, str(out_path), save_as_external_data=False)
+            stale_data.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    note_suffix = f" [{weight_note}]" if weight_note else ""
+    print(f"Exported -> {out_path} ({'fp16' if actual_fp16 else 'fp32'}, opset={opset}, device={device.type}){note_suffix}")
 
 
 def main() -> None:
@@ -101,7 +117,7 @@ def main() -> None:
     p.add_argument("--output-dir", type=Path, default=Path("onnx_models"))
     p.add_argument("--spandrel-weights", type=Path, default=None, help="Export a Spandrel upscaler (.pth/.safetensors)")
     p.add_argument("--opset", type=int, default=17)
-    p.add_argument("--fp16", action="store_true", help="Export FP16 weights for faster ROCm/MIGraphX inference")
+    p.add_argument("--fp16", action="store_true", help="Export FP16 weights for faster GPU TensorCore/ROCm inference")
     args = p.parse_args()
 
     cfg = load_config(args.config if args.config.exists() else None)
@@ -113,7 +129,10 @@ def main() -> None:
         if cfg.segmenter.weights:
             st = torch.load(cfg.segmenter.weights, map_location="cpu", weights_only=True)
             seg.load_state_dict(st["model"] if isinstance(st, dict) and "model" in st else st)
-        dummy = torch.rand(1, 3, cfg.segmenter.input_size, cfg.segmenter.input_size)
+            note = f"trained: {cfg.segmenter.weights}"
+        else:
+            note = "untrained baseline (empty-mask prior; use Brush Mask or train_segmenter)"
+        dummy = torch.rand(1, 3, 256, 256)
         _export(
             _SegmenterProbWrapper(seg),
             (dummy,),
@@ -123,6 +142,7 @@ def main() -> None:
             {"rgb": {2: "h", 3: "w"}, "mask_prob": {2: "h", 3: "w"}},
             opset=args.opset,
             fp16=args.fp16,
+            weight_note=note,
         )
 
     if args.model in ("inpainter", "all"):
@@ -134,6 +154,9 @@ def main() -> None:
         if cfg.inpainter.weights:
             st = torch.load(cfg.inpainter.weights, map_location="cpu", weights_only=True)
             inp.load_state_dict(st["model"] if isinstance(st, dict) and "model" in st else st)
+            note = f"trained: {cfg.inpainter.weights}"
+        else:
+            note = "untrained baseline (smooth depixelation hint; train_inpainter for generative detail)"
         sz = cfg.inpainter.roi_size
         dummy_rgb = torch.rand(1, 3, sz, sz)
         dummy_mask = torch.zeros(1, 1, sz, sz)
@@ -146,6 +169,7 @@ def main() -> None:
             {"rgb": {2: "h", 3: "w"}, "mask": {2: "h", 3: "w"}, "restored": {2: "h", 3: "w"}},
             opset=args.opset,
             fp16=args.fp16,
+            weight_note=note,
         )
 
     if args.model in ("upscaler", "all"):
@@ -157,6 +181,12 @@ def main() -> None:
             spandrel_weights=cfg.upscaler.spandrel_weights,
             device="cpu",
         )
+        if cfg.upscaler.spandrel_weights:
+            note = f"spandrel: {cfg.upscaler.spandrel_weights}"
+        elif cfg.upscaler.weights:
+            note = f"trained: {cfg.upscaler.weights}"
+        else:
+            note = "untrained baseline (clean bicubic 4x; pass --spandrel-weights for Real-ESRGAN/SPAN)"
         dummy = torch.rand(1, 3, 128, 128)
         _export(
             up,
@@ -167,6 +197,7 @@ def main() -> None:
             {"lr": {2: "h", 3: "w"}, "sr": {2: "h_out", 3: "w_out"}},
             opset=args.opset,
             fp16=args.fp16,
+            weight_note=note,
         )
 
 

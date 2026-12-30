@@ -46,9 +46,12 @@ class CompactSPANUpscaler(nn.Module):
         self.blocks = nn.ModuleList([SPABlock(num_channels) for _ in range(num_blocks)])
         self.trunk_fuse = nn.Conv2d(num_channels * 2, num_channels, kernel_size=1)
 
-        # PixelShuffle upsampler
+        # PixelShuffle upsampler (zero-initialized so baseline starts as clean bicubic)
+        up_conv = nn.Conv2d(num_channels, 3 * (scale * scale), kernel_size=3, padding=1)
+        nn.init.zeros_(up_conv.weight)
+        nn.init.zeros_(up_conv.bias)
         self.upsample = nn.Sequential(
-            nn.Conv2d(num_channels, 3 * (scale * scale), kernel_size=3, padding=1),
+            up_conv,
             nn.PixelShuffle(scale),
         )
 
@@ -60,7 +63,7 @@ class CompactSPANUpscaler(nn.Module):
             h = blk(h)
         fused = self.trunk_fuse(torch.cat([h, feat0], dim=1))
         residual = self.upsample(fused)
-        base = F.interpolate(x, scale_factor=self.scale, mode="bicubic", align_corners=False)
+        base = F.interpolate(x, scale_factor=float(self.scale), mode="bicubic", align_corners=False)
         return (base + residual).clamp(0.0, 1.0)
 
 

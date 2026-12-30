@@ -5,10 +5,12 @@
 namespace clearview {
 
 enum class ExecutionProvider {
-  Auto = 0,      // MIGraphX -> ROCm -> CPU
-  MIGraphX = 1,
-  ROCm = 2,
-  CPU = 3,
+  Auto = 0,      // CUDA -> ROCm -> MIGraphX -> CPU
+  CUDA = 1,      // NVIDIA RTX (Blackwell / Ada / Ampere)
+  TensorRT = 2,  // NVIDIA TensorRT FP16 engine cache + CUDA fallback
+  ROCm = 3,      // AMD ROCm / HIP
+  MIGraphX = 4,  // AMD MIGraphX FP16
+  CPU = 5,
 };
 
 enum class ColorFixMode {
@@ -34,14 +36,14 @@ struct PipelineConfig {
 
   // Stage 0: Pre-processing
   bool deinterlace = false;
-  float deartifact_strength = 0.0f;  // 0.0 = off, 0.0..1.0 = edge-preserving deblock
+  float deartifact_strength = 0.0f;
 
   // Stage 1: Segmentation & Scene Cut Detection
   int seg_input_size = 512;
   float mask_threshold = 0.45f;
   int mask_dilate_px = 6;
   int temporal_mask_window = 3;
-  float scene_cut_threshold = 28.0f;  // Auto-resets temporal state on hard cuts
+  float scene_cut_threshold = 28.0f;
 
   // Stage 2: ROI Inpainting
   int roi_size = 384;
@@ -54,17 +56,17 @@ struct PipelineConfig {
   int tile_overlap = 24;
 
   // Stage 4: Temporal Lock & Post-Processing
-  float temporal_lock_blend = 0.0f;  // 0.0 = off, 0.15..0.45 = motion-gated anti-flicker lock
+  float temporal_lock_blend = 0.0f;
   ColorFixMode color_fix = ColorFixMode::Wavelet;
-  float grain_strength = 0.0f;       // 0.0 = off, 0.02..0.15 = organic film grain
+  float grain_strength = 0.0f;
 
   // Media / Streaming
-  bool use_vaapi_decode = false;
+  bool use_hw_decode = false;  // Auto-tries CUDA NVDEC (NVIDIA) then VAAPI (AMD/Intel)
   bool loop_file = true;
 
   // Export
   std::string export_path = "clearview_export.mp4";
-  std::string export_codec = "h264_vaapi";
+  std::string export_codec = "auto";  // "auto" -> h264_nvenc -> h264_vaapi -> libx264
   int export_quality = 20;
 };
 

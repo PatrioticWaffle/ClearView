@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/paths.hpp"
+
 extern "C" {
 #include <libavutil/opt.h>
 }
@@ -35,7 +37,7 @@ bool VideoWriter::init_vaapi_frames(int width, int height) {
   return codec_ctx_->hw_frames_ctx != nullptr;
 }
 
-bool VideoWriter::open(const std::string& output_path,
+bool VideoWriter::open(const std::string& raw_output_path,
                        int width,
                        int height,
                        double fps,
@@ -43,6 +45,7 @@ bool VideoWriter::open(const std::string& output_path,
                        int quality,
                        std::string& out_error) {
   close();
+  const std::string output_path = normalize_media_uri(raw_output_path);
 
   // Ensure even dimensions required by YUV420P / NV12 codecs.
   width_ = (width / 2) * 2;
@@ -57,11 +60,15 @@ bool VideoWriter::open(const std::string& output_path,
     return false;
   }
 
-  // Try preferred codec first (e.g. h264_vaapi), then clean software fallbacks.
+  // Try preferred codec first; "auto" tries NVIDIA NVENC -> AMD/Intel VAAPI -> libx264 -> mpeg4.
   std::vector<std::string> candidates;
-  if (!preferred_codec.empty()) candidates.push_back(preferred_codec);
-  if (preferred_codec != "libx264") candidates.push_back("libx264");
-  candidates.push_back("mpeg4");
+  if (preferred_codec.empty() || preferred_codec == "auto") {
+    candidates = {"h264_nvenc", "h264_vaapi", "libx264", "mpeg4"};
+  } else {
+    candidates.push_back(preferred_codec);
+    if (preferred_codec != "libx264") candidates.push_back("libx264");
+    candidates.push_back("mpeg4");
+  }
 
   const AVCodec* encoder = nullptr;
   bool opened = false;
@@ -85,6 +92,7 @@ bool VideoWriter::open(const std::string& output_path,
     }
 
     const bool want_vaapi = name.size() > 6 && name.substr(name.size() - 6) == "_vaapi";
+    const bool want_nvenc = name.size() > 6 && name.substr(name.size() - 6) == "_nvenc";
     if (want_vaapi) {
       codec_ctx_->pix_fmt = AV_PIX_FMT_VAAPI;
       av_opt_set_int(codec_ctx_->priv_data, "qp", std::clamp(quality, 10, 45), 0);
@@ -94,6 +102,13 @@ bool VideoWriter::open(const std::string& output_path,
         continue;
       }
       using_vaapi_ = true;
+    } else if (want_nvenc) {
+      codec_ctx_->pix_fmt = AV_PIX_FMT_YUV420P;
+      av_opt_set(codec_ctx_->priv_data, "preset", "p5", 0);
+      av_opt_set(codec_ctx_->priv_data, "rc", "vbr", 0);
+      av_opt_set_int(codec_ctx_->priv_data, "cq", std::clamp(quality, 10, 45), 0);
+      codec_ctx_->bit_rate = 0;
+      using_vaapi_ = false;
     } else {
       codec_ctx_->pix_fmt = AV_PIX_FMT_YUV420P;
       if (name == "libx264" || name == "libx265") {
@@ -117,7 +132,7 @@ bool VideoWriter::open(const std::string& output_path,
   }
 
   if (!opened || !codec_ctx_) {
-    out_error = "Could not open any video encoder (tried VAAPI, libx264, mpeg4).";
+    out_error = "Could not open any video encoder (tried NVENC, VAAPI, libx264, mpeg4).";
     close();
     return false;
   }

@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
+#include "core/paths.hpp"
 #include "imgui.h"
 #include "media/image_writer.hpp"
 
@@ -81,18 +83,42 @@ void upload_mask_overlay_texture(GLuint& tex, int& cur_w, int& cur_h, const Mask
 
 AppUI::AppUI(StreamEngine& engine) : engine_(engine) {
   cfg_ = engine_.config();
-  copy_to_buf("../onnx_models/segmenter.onnx", seg_path_buf_.data(), seg_path_buf_.size());
-  copy_to_buf("../onnx_models/inpainter.onnx", inp_path_buf_.data(), inp_path_buf_.size());
-  copy_to_buf("../onnx_models/upscaler_4x.onnx", up_path_buf_.data(), up_path_buf_.size());
+  copy_to_buf(resolve_default_model_path("segmenter.onnx"), seg_path_buf_.data(), seg_path_buf_.size());
+  copy_to_buf(resolve_default_model_path("inpainter.onnx"), inp_path_buf_.data(), inp_path_buf_.size());
+  copy_to_buf(resolve_default_model_path("upscaler_4x.onnx"), up_path_buf_.data(), up_path_buf_.size());
   copy_to_buf(cfg_.export_path, export_path_buf_.data(), export_path_buf_.size());
   copy_to_buf("clearview_restored.png", image_export_path_buf_.data(), image_export_path_buf_.size());
   copy_to_buf("clearview_mask.png", mask_export_path_buf_.data(), mask_export_path_buf_.size());
+
+  autoload_available_models();
 }
 
 AppUI::~AppUI() {
   if (tex_orig_) glDeleteTextures(1, &tex_orig_);
   if (tex_restored_) glDeleteTextures(1, &tex_restored_);
   if (tex_mask_) glDeleteTextures(1, &tex_mask_);
+}
+
+void AppUI::autoload_available_models() {
+  if (!OrtModelSession::compiled_with_onnxruntime()) return;
+  int loaded = 0;
+  std::string err;
+  if (std::filesystem::exists(seg_path_buf_.data())) {
+    if (engine_.pipeline().load_segmenter(seg_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) ++loaded;
+  }
+  if (std::filesystem::exists(inp_path_buf_.data())) {
+    if (engine_.pipeline().load_inpainter(inp_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) ++loaded;
+  }
+  if (std::filesystem::exists(up_path_buf_.data())) {
+    if (engine_.pipeline().load_upscaler(up_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) ++loaded;
+  }
+  if (loaded > 0) {
+    ui_notice_ = "Auto-loaded " + std::to_string(loaded) + " ONNX model(s)";
+    ui_notice_is_error_ = false;
+  } else if (!err.empty()) {
+    ui_notice_ = err;
+    ui_notice_is_error_ = true;
+  }
 }
 
 void AppUI::init_style() {
@@ -116,7 +142,8 @@ void AppUI::init_style() {
   c[ImGuiCol_SliderGrab] = ImVec4(0.26f, 0.68f, 0.88f, 1.0f);
 }
 
-void AppUI::set_initial_source(const std::string& uri) {
+void AppUI::set_initial_source(const std::string& raw_uri) {
+  const std::string uri = normalize_media_uri(raw_uri);
   copy_to_buf(uri, uri_buf_.data(), uri_buf_.size());
   manual_mask_ = MaskFrame{};
   engine_.pipeline().clear_manual_mask();
@@ -124,6 +151,8 @@ void AppUI::set_initial_source(const std::string& uri) {
   if (!engine_.open_source(uri, cfg_, err)) {
     ui_notice_ = err;
     ui_notice_is_error_ = true;
+  } else {
+    ui_notice_.clear();
   }
 }
 
@@ -163,37 +192,36 @@ void AppUI::update_textures(const ProcessedFrame& pf) {
 void AppUI::render_top_bar(const EngineTelemetry& tele) {
   ImGui::BeginChild("TopBar", ImVec2(0, 78), true);
 
-  ImGui::TextUnformatted("Source (Image / Video / RTSP / HLS):");
+  ImGui::TextUnformatted("Source:");
   ImGui::SameLine();
-  ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 320.0f);
+  ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 390.0f);
   bool enter = ImGui::InputText("##uri", uri_buf_.data(), uri_buf_.size(), ImGuiInputTextFlags_EnterReturnsTrue);
 
   ImGui::SameLine();
-  if (ImGui::Button("Open", ImVec2(66, 0)) || enter) {
-    manual_mask_ = MaskFrame{};
-    engine_.pipeline().clear_manual_mask();
-    std::string err;
-    if (engine_.open_source(uri_buf_.data(), cfg_, err)) {
-      ui_notice_.clear();
-    } else {
-      ui_notice_ = err;
-      ui_notice_is_error_ = true;
+  if (ImGui::Button("Browse", ImVec2(66, 0))) {
+    std::string picked = pick_file_dialog("Open Image or Video");
+    if (!picked.empty()) {
+      set_initial_source(picked);
     }
   }
   ImGui::SameLine();
-  if (ImGui::Button(tele.is_playing ? "Pause" : "Play", ImVec2(66, 0))) {
+  if (ImGui::Button("Open", ImVec2(58, 0)) || enter) {
+    set_initial_source(uri_buf_.data());
+  }
+  ImGui::SameLine();
+  if (ImGui::Button(tele.is_playing ? "Pause" : "Play", ImVec2(62, 0))) {
     engine_.set_playing(!tele.is_playing);
   }
   ImGui::SameLine();
-  if (ImGui::Button("Step", ImVec2(54, 0))) {
+  if (ImGui::Button("Step", ImVec2(50, 0))) {
     engine_.step_once();
   }
   ImGui::SameLine();
-  if (ImGui::Button("Stop", ImVec2(54, 0))) {
+  if (ImGui::Button("Stop", ImVec2(50, 0))) {
     engine_.close_source();
   }
   ImGui::SameLine();
-  if (ImGui::Checkbox("VAAPI Dec", &cfg_.use_vaapi_decode)) {
+  if (ImGui::Checkbox("HW Dec", &cfg_.use_hw_decode)) {
     engine_.update_config(cfg_);
   }
 
@@ -219,7 +247,7 @@ void AppUI::render_top_bar(const EngineTelemetry& tele) {
 }
 
 void AppUI::render_viewport(const EngineTelemetry& tele) {
-  ImGui::BeginChild("ViewportPane", ImVec2(ImGui::GetContentRegionAvail().x - 375.0f, 0), true);
+  ImGui::BeginChild("ViewportPane", ImVec2(ImGui::GetContentRegionAvail().x - 385.0f, 0), true);
 
   const char* modes[] = {"Split Wipe", "Restored", "Original", "Side-by-Side"};
   ImGui::SetNextItemWidth(120.0f);
@@ -259,9 +287,9 @@ void AppUI::render_viewport(const EngineTelemetry& tele) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
 
   if (tex_orig_ == 0 || orig_w_ <= 0 || orig_h_ <= 0) {
-    ImVec2 center(origin.x + avail.x * 0.5f - 180.0f, origin.y + avail.y * 0.5f - 20.0f);
+    ImVec2 center(origin.x + avail.x * 0.5f - 190.0f, origin.y + avail.y * 0.5f - 20.0f);
     ImGui::SetCursorScreenPos(center);
-    ImGui::TextDisabled("No active image/video/stream.\nDrag & drop a file here or enter a path/URL above.");
+    ImGui::TextDisabled("No active image/video/stream.\nClick Browse, drag & drop a file, or enter a path/RTSP/HLS URL.");
   } else if (view_mode_ == 3) {
     const float half_w = std::max(10.0f, (avail.x - 10.0f) * 0.5f);
     const float aspect = static_cast<float>(orig_w_) / static_cast<float>(orig_h_);
@@ -349,12 +377,19 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
   if (ImGui::CollapsingHeader("ONNX Runtime Models", ImGuiTreeNodeFlags_DefaultOpen)) {
     if (!OrtModelSession::compiled_with_onnxruntime()) {
       ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
-                         "ORT SDK not linked (passthrough mode).\nRebuild with -DONNXRUNTIME_ROOT=...");
+                         "ORT SDK not linked (passthrough mode).\nRun: bash native/scripts/setup_onnxruntime.sh");
     }
 
-    const char* eps[] = {"Auto (MIGraphX->ROCm->CPU)", "MIGraphX", "ROCm", "CPU"};
+    const char* eps[] = {
+        "Auto (CUDA / ROCm / CPU)",
+        "CUDA (NVIDIA RTX)",
+        "TensorRT (NVIDIA FP16)",
+        "ROCm (AMD)",
+        "MIGraphX (AMD FP16)",
+        "CPU",
+    };
     int ep_idx = static_cast<int>(cfg_.provider);
-    if (ImGui::Combo("Backend", &ep_idx, eps, 4)) {
+    if (ImGui::Combo("Backend", &ep_idx, eps, 6)) {
       cfg_.provider = static_cast<ExecutionProvider>(ep_idx);
       engine_.update_config(cfg_);
     }
@@ -367,20 +402,33 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
       std::string err;
       ui_notice_.clear();
       ui_notice_is_error_ = false;
-      if (seg_path_buf_[0] != '\0' &&
-          !engine_.pipeline().load_segmenter(seg_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
-        ui_notice_ = err;
-        ui_notice_is_error_ = true;
+      int ok_count = 0;
+      if (seg_path_buf_[0] != '\0') {
+        if (!engine_.pipeline().load_segmenter(seg_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
+          ui_notice_ = err;
+          ui_notice_is_error_ = true;
+        } else {
+          ++ok_count;
+        }
       }
-      if (inp_path_buf_[0] != '\0' &&
-          !engine_.pipeline().load_inpainter(inp_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
-        ui_notice_ = err;
-        ui_notice_is_error_ = true;
+      if (inp_path_buf_[0] != '\0') {
+        if (!engine_.pipeline().load_inpainter(inp_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
+          ui_notice_ = err;
+          ui_notice_is_error_ = true;
+        } else {
+          ++ok_count;
+        }
       }
-      if (up_path_buf_[0] != '\0' &&
-          !engine_.pipeline().load_upscaler(up_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
-        ui_notice_ = err;
-        ui_notice_is_error_ = true;
+      if (up_path_buf_[0] != '\0') {
+        if (!engine_.pipeline().load_upscaler(up_path_buf_.data(), cfg_.provider, cfg_.cpu_threads, err)) {
+          ui_notice_ = err;
+          ui_notice_is_error_ = true;
+        } else {
+          ++ok_count;
+        }
+      }
+      if (!ui_notice_is_error_ && ok_count > 0) {
+        ui_notice_ = "Loaded " + std::to_string(ok_count) + " model(s) successfully";
       }
       engine_.reprocess_current_frame();
     }
@@ -394,6 +442,9 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
                 ms.seg_loaded ? ms.seg_ep.c_str() : "off",
                 ms.inp_loaded ? ms.inp_ep.c_str() : "off",
                 ms.up_loaded ? ms.up_ep.c_str() : "off");
+    if (!ms.last_error.empty()) {
+      ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.35f, 1.0f), "ORT Error: %s", ms.last_error.c_str());
+    }
   }
 
   bool changed = false;
@@ -464,22 +515,33 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
     }
   }
 
-  if (ImGui::CollapsingHeader("Video / Stream Export (VAAPI)")) {
+  if (ImGui::CollapsingHeader("Video / Stream Export (NVENC / VAAPI)")) {
     ImGui::InputText("Output", export_path_buf_.data(), export_path_buf_.size());
-    const char* codecs[] = {"h264_vaapi", "hevc_vaapi", "libx264"};
+    const char* codec_labels[] = {
+        "Auto (NVENC -> VAAPI -> x264)",
+        "av1_nvenc (RTX 50/40 AV1)",
+        "hevc_nvenc (NVIDIA HEVC)",
+        "h264_nvenc (NVIDIA H.264)",
+        "h264_vaapi (AMD/Intel H.264)",
+        "hevc_vaapi (AMD/Intel HEVC)",
+        "libx264 (CPU H.264)",
+    };
+    const char* codec_ids[] = {
+        "auto", "av1_nvenc", "hevc_nvenc", "h264_nvenc", "h264_vaapi", "hevc_vaapi", "libx264",
+    };
     static int codec_idx = 0;
-    if (ImGui::Combo("Codec", &codec_idx, codecs, 3)) {
-      cfg_.export_codec = codecs[codec_idx];
+    if (ImGui::Combo("Codec", &codec_idx, codec_labels, 7)) {
+      cfg_.export_codec = codec_ids[codec_idx];
       engine_.update_config(cfg_);
     }
-    if (ImGui::SliderInt("QP / CRF", &cfg_.export_quality, 12, 35)) {
+    if (ImGui::SliderInt("CQ / QP / CRF", &cfg_.export_quality, 12, 35)) {
       engine_.update_config(cfg_);
     }
 
     if (!tele.is_recording) {
       if (ImGui::Button("Start Recording / Export", ImVec2(-1, 0))) {
         std::string err;
-        if (!engine_.start_recording(export_path_buf_.data(), codecs[codec_idx], cfg_.export_quality, err)) {
+        if (!engine_.start_recording(export_path_buf_.data(), codec_ids[codec_idx], cfg_.export_quality, err)) {
           ui_notice_ = err;
           ui_notice_is_error_ = true;
         } else {
@@ -521,7 +583,10 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
   if (!ui_notice_.empty()) {
     ImGui::Separator();
     ImVec4 col = ui_notice_is_error_ ? ImVec4(1.0f, 0.45f, 0.35f, 1.0f) : ImVec4(0.35f, 0.90f, 0.55f, 1.0f);
-    ImGui::TextColored(col, "%s", ui_notice_.c_str());
+    ImGui::TextWrapped("%s", "");
+    ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::TextWrapped("%s", ui_notice_.c_str());
+    ImGui::PopStyleColor();
   }
 
   ImGui::EndChild();

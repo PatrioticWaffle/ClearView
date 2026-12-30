@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
+
+#include "core/paths.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -27,11 +30,17 @@ bool encode_single_frame(const uint8_t* src_data,
                          int width,
                          int height,
                          AVPixelFormat src_fmt,
-                         const std::string& path,
+                         const std::string& raw_path,
                          std::string& out_error) {
-  if (!src_data || width <= 0 || height <= 0) {
-    out_error = "No image data available to save.";
+  const std::string path = normalize_media_uri(raw_path);
+  if (!src_data || width <= 0 || height <= 0 || path.empty()) {
+    out_error = "No image data or output path available to save.";
     return false;
+  }
+  const auto parent = std::filesystem::path(path).parent_path();
+  if (!parent.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
   }
 
   const std::string ext = lower_ext(path);

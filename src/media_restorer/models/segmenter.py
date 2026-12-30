@@ -81,10 +81,12 @@ class FrequencyAwareSegmenter(nn.Module):
         self.dec2 = ResConvBlock(c * 2, c)
 
         self.head = nn.Conv2d(c, 1, kernel_size=1)
+        nn.init.zeros_(self.head.weight)
+        nn.init.constant_(self.head.bias, -3.5)
 
     @staticmethod
     def _align_and_cat(up: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
-        if up.shape[-2:] != skip.shape[-2:]:
+        if not torch.jit.is_tracing() and up.shape[-2:] != skip.shape[-2:]:
             up = F.interpolate(up, size=skip.shape[-2:], mode="bilinear", align_corners=False)
         return torch.cat([up, skip], dim=1)
 

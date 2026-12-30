@@ -3,8 +3,9 @@
 # native/third_party/onnxruntime/ and rebuild ClearView Native with HAVE_ONNXRUNTIME=1.
 #
 # Usage:
-#   bash native/scripts/setup_onnxruntime.sh --rocm   # (Default) Use/install onnxruntime-rocm in .venv
-#   bash native/scripts/setup_onnxruntime.sh --cpu    # Use/install standard CPU onnxruntime in .venv
+#   bash native/scripts/setup_onnxruntime.sh --cuda   # NVIDIA RTX (RTX 5060 / 40xx / 30xx via onnxruntime-gpu)
+#   bash native/scripts/setup_onnxruntime.sh --rocm   # AMD Radeon (780M / RX 7000 / 9000 via onnxruntime-rocm)
+#   bash native/scripts/setup_onnxruntime.sh --cpu    # CPU-only ONNX Runtime
 #   bash native/scripts/setup_onnxruntime.sh --from-venv /path/to/.venv
 
 set -euo pipefail
@@ -13,20 +14,32 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NATIVE_DIR="$REPO_ROOT/native"
 ORT_ROOT="$NATIVE_DIR/third_party/onnxruntime"
 VENV_DIR="$REPO_ROOT/.venv"
-MODE="rocm"
+MODE="auto"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --cuda) MODE="cuda"; shift ;;
     --rocm) MODE="rocm"; shift ;;
     --cpu) MODE="cpu"; shift ;;
     --from-venv) VENV_DIR="$2"; MODE="existing"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 [--rocm | --cpu | --from-venv /path/to/venv]"
+      echo "Usage: $0 [--cuda | --rocm | --cpu | --from-venv /path/to/venv]"
       exit 0
       ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
+
+if [[ "$MODE" == "auto" ]]; then
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    MODE="cuda"
+  elif [[ -e /dev/kfd ]]; then
+    MODE="rocm"
+  else
+    MODE="cpu"
+  fi
+  echo "[ClearView] Auto-detected GPU mode: $MODE"
+fi
 
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   echo "[ClearView] Creating Python venv at $VENV_DIR..."
@@ -36,18 +49,28 @@ fi
 PY="$VENV_DIR/bin/python"
 PIP="$VENV_DIR/bin/pip"
 
-# 1. Ensure onnxruntime (ROCm or CPU) is installed in the venv
-if ! "$PY" -c "import onnxruntime" 2>/dev/null; then
-  if [[ "$MODE" == "rocm" ]]; then
+# 1. Install the requested ONNX Runtime wheel into the venv if needed
+if [[ "$MODE" == "cuda" ]]; then
+  if ! "$PY" -c "import onnxruntime as ort; assert 'CUDAExecutionProvider' in ort.get_available_providers()" 2>/dev/null; then
+    echo "[ClearView] Installing onnxruntime-gpu (CUDA / TensorRT) into $VENV_DIR..."
+    "$PIP" uninstall -y onnxruntime onnxruntime-rocm >/dev/null 2>&1 || true
+    "$PIP" install --upgrade onnxruntime-gpu
+  fi
+elif [[ "$MODE" == "rocm" ]]; then
+  if ! "$PY" -c "import onnxruntime" 2>/dev/null; then
     echo "[ClearView] Installing onnxruntime-rocm into $VENV_DIR..."
     if ! "$PIP" install onnxruntime-rocm; then
       echo "[ClearView] onnxruntime-rocm wheel unavailable for this Python; falling back to CPU onnxruntime..."
       "$PIP" install onnxruntime
     fi
-  elif [[ "$MODE" == "cpu" ]]; then
+  fi
+elif [[ "$MODE" == "cpu" ]]; then
+  if ! "$PY" -c "import onnxruntime" 2>/dev/null; then
     echo "[ClearView] Installing CPU onnxruntime into $VENV_DIR..."
     "$PIP" install onnxruntime
-  else
+  fi
+else
+  if ! "$PY" -c "import onnxruntime" 2>/dev/null; then
     echo "ERROR: onnxruntime is not installed in $VENV_DIR."
     exit 1
   fi
@@ -66,7 +89,7 @@ echo "[ClearView] Found ONNX Runtime v$ORT_VER at $CAPI_DIR"
 mkdir -p "$ORT_ROOT/include" "$ORT_ROOT/lib"
 rm -f "$ORT_ROOT/lib"/libonnxruntime*.so*
 
-# Stage shared libraries (including ROCm/MIGraphX provider libraries if present)
+# Stage shared libraries (including CUDA/TensorRT/ROCm/MIGraphX provider libraries)
 cp -av "$CAPI_DIR"/libonnxruntime*.so* "$ORT_ROOT/lib/"
 
 # Ensure both unversioned linker symlink (libonnxruntime.so) and SONAME symlink (libonnxruntime.so.1) exist
@@ -79,17 +102,32 @@ REAL_SO_BASE="$(basename "$REAL_SO")"
 ln -sf "$REAL_SO_BASE" "$ORT_ROOT/lib/libonnxruntime.so"
 ln -sf "$REAL_SO_BASE" "$ORT_ROOT/lib/libonnxruntime.so.1"
 
-# Also symlink any ROCm/MIGraphX provider libs from site-packages if installed alongside
-"$PY" -c "
-import pathlib, site, shutil
-lib_dir = pathlib.Path('$ORT_ROOT/lib')
+# Symlink any pip-bundled NVIDIA CUDA/cuDNN/TensorRT or AMD ROCm/MIGraphX shared libraries into ORT_ROOT/lib
+# so RPATH resolves GPU dependencies automatically without manual LD_LIBRARY_PATH hacks.
+"$PY" - "$ORT_ROOT/lib" <<'PYEOF'
+import pathlib, site, sys
+
+lib_dir = pathlib.Path(sys.argv[1])
+patterns = (
+    "nvidia/*/lib/*.so*",
+    "tensorrt_libs/*.so*",
+    "onnxruntime_ep_migraphx/*.so*",
+    "migraphx_libs/*.so*",
+    "_rocm_sdk_*/lib/*.so*",
+    "torch/lib/*.so*",
+)
+linked = 0
 for sp in site.getsitepackages():
-    for pat in ('onnxruntime_ep_migraphx/*.so*', 'migraphx_libs/*.so*'):
-        for f in pathlib.Path(sp).glob(pat):
+    sp_path = pathlib.Path(sp)
+    for pat in patterns:
+        for f in sp_path.glob(pat):
             dst = lib_dir / f.name
-            if not dst.exists():
-                dst.symlink_to(f)
-" 2>/dev/null || true
+            if not dst.exists() and not dst.is_symlink():
+                dst.symlink_to(f.resolve())
+                linked += 1
+if linked:
+    print(f"[ClearView] Linked {linked} GPU runtime library file(s) from venv into {lib_dir}")
+PYEOF
 
 # 3. Fetch matching C/C++ headers from microsoft/onnxruntime for tag v$ORT_VER
 TAG="v$ORT_VER"
@@ -144,7 +182,5 @@ cmake -S "$NATIVE_DIR" -B "$NATIVE_DIR/build" \
 cmake --build "$NATIVE_DIR/build" -j"$(nproc)"
 
 echo ""
-echo "[ClearView] SUCCESS! ONNX Runtime v$ORT_VER is now linked into:"
-echo "  $NATIVE_DIR/build/clearview"
-echo "Run it with:"
-echo "  $NATIVE_DIR/build/clearview"
+echo "[ClearView] Running native self-test..."
+"$NATIVE_DIR/build/clearview" --self-test || true

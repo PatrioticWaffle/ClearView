@@ -1,0 +1,121 @@
+# Preset tuned for Fedora Linux + NVIDIA GeForce RTX 5060 (Blackwell, sm_120, 8 GB GDDR7)
+# Features 5th-Gen Tensor Cores (FP16/BF16) and 9th-Gen NVENC (AV1 / HEVC / H.264 hardware encode).
+# (Note: If you have the 16 GB RTX 5060 Ti, you can double batch_size and set tile_size: 512.)
+
+runtime:
+  device: "auto"                # Uses CUDA (Blackwell sm_120 requires PyTorch 2.7+ built with cu128+)
+  dtype: "bfloat16"             # Native Blackwell Tensor Core bfloat16 acceleration
+  num_workers: 4
+  seed: 42
+  offline_only: true
+  offload_between_stages: true  # Essential on 8 GB GDDR7 when chaining SDXL/ControlNet + Upscaler
+
+preprocess:
+  deinterlace: false
+  deartifact_strength: 0.0      # Set 0.25-0.55 to clean JPEG/H.264 macroblocks before upscaling
+
+postprocess:
+  color_fix: "wavelet"          # "none" | "wavelet" | "reinhard"
+  grain_strength: 0.0           # 0.03-0.07 adds subtle film grain
+  grain_size: 1.0
+
+segmenter:
+  enabled: true
+  weights: null
+  base_channels: 32
+  input_size: 512
+  threshold: 0.45
+  dilate_px: 8
+  min_area_px: 64
+
+inpainter:
+  enabled: true
+  backend: "ffc"                # "ffc" (fast Tensor Core) | "sdxl" (local SDXL-Inpaint w/ CPU offload) | "propainter"
+  weights: null
+  sdxl_model_path: null
+  propainter_root: null
+  base_channels: 48
+  num_ffc_blocks: 6
+  onnx_safe: true
+  roi_size: 512                 # 512x512 ROI crop stays under ~2.2 GB VRAM on 8 GB GDDR7
+  roi_pad: 80
+  feather_px: 15
+  preserve_mosaic_hint: true
+
+upscaler:
+  enabled: true
+  scale: 4
+  weights: null
+  spandrel_weights: null        # Drop in any ESRGAN, SwinIR, HAT, DAT, or SPAN .pth/.safetensors
+  num_channels: 48
+  num_blocks: 6
+  tile_size: 384                # Sweet spot for 8 GB GDDR7 (~3.5-4.5 GB peak VRAM, saturates 3,840 CUDA cores)
+  tile_overlap: 32
+
+generative:
+  enabled: false
+  creativity: 0.25              # 0.1-0.2 faithful | 0.4-0.6 generative textures (uses VAE tiling + CPU offload for 8 GB)
+  base_model_path: null
+  controlnet_tile_path: null
+  steps: 18
+  guidance_scale: 5.5
+  controlnet_scale: 0.75
+  tile_size: 640
+  tile_overlap: 64
+
+face_detailer:
+  enabled: false
+  backend: "auto"               # "auto" | "codeformer" | "gfpgan" | "yolo_crop"
+  fidelity_weight: 0.7
+  codeformer_weights: null
+  gfpgan_weights: null
+  yolo_weights: null
+  yolo_conf: 0.35
+  crop_size: 512
+  crop_pad: 48
+
+temporal:
+  scene_detection: true
+  scene_threshold: 27.0
+  temporal_lock: false          # Enable (true) for live-action skin/fabric shimmer suppression
+  temporal_blend: 0.35
+  flow_occlusion_thresh: 2.5
+
+interpolation:
+  enabled: false
+  multiplier: 2                 # 2x FPS (24->48 / 30->60 fps) via RIFE ONNX CUDA or DIS optical flow
+  backend: "auto"
+  rife_weights: null
+
+video:
+  chunk_size: 30
+  temporal_mask_window: 3
+  crf: 19                       # Maps to NVENC -cq 19 (visually transparent)
+  codec: "hevc_nvenc"           # Blackwell 9th-Gen NVENC: "av1_nvenc", "hevc_nvenc", or "h264_nvenc"
+  pix_fmt: "yuv420p"
+  crash_recovery: true
+  work_dir: "outputs/work_cache"
+  keep_frame_cache: false
+
+degradation:
+  domain: "hybrid"              # 2D animations + real photos
+  patch_size: 384
+  mosaic_prob: 0.45
+  bar_prob: 0.25
+  blur_patch_prob: 0.15
+  clean_negative_prob: 0.15
+  mosaic_min_block: 6
+  mosaic_max_block: 24
+  white_bar_prob: 0.35
+  jpeg_prob: 0.70
+  jpeg_quality_min: 40
+  jpeg_quality_max: 92
+  chroma_subsample_prob: 0.40
+  ringing_prob: 0.30
+  noise_prob: 0.50
+
+training:
+  # Sized specifically for 8 GB GDDR7 VRAM on RTX 5060 with BF16 + gradient accumulation
+  segmenter: { epochs: 40, batch_size: 8, grad_accum: 2, lr: 3.0e-4, save_every: 5 }
+  inpainter: { epochs: 80, batch_size: 3, grad_accum: 8, lr_g: 2.0e-4, lr_d: 1.0e-4, gan_weight: 0.05, lpips_weight: 0.2, save_every: 5 }
+  upscaler:  { psnr_epochs: 30, gan_epochs: 30, lr_patch_size: 96, batch_size: 6, grad_accum: 3, lr_g: 2.0e-4, lr_d: 1.0e-4, save_every: 5 }

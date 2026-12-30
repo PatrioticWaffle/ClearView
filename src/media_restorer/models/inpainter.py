@@ -152,6 +152,8 @@ class FFCInpainter(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.head = nn.Conv2d(c, 3, kernel_size=7, padding=3, padding_mode="reflect")
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
 
     def forward(
         self,
@@ -162,11 +164,11 @@ class FFCInpainter(nn.Module):
         """Reconstruct masked pixels in [0, 1].
 
         When preserve_mosaic_hint=True, blurred low-frequency RGB under the mask is kept
-        as input so mosaic color/lighting guides reconstruction instead of zeroing it out.
+        as input and residual base so mosaic color/lighting guides reconstruction.
         """
+        hint = F.avg_pool2d(F.pad(rgb, (4, 4, 4, 4), mode="reflect"), kernel_size=9, stride=1)
+        hint = F.avg_pool2d(F.pad(hint, (4, 4, 4, 4), mode="reflect"), kernel_size=9, stride=1)
         if preserve_mosaic_hint:
-            # Smooth any hard mosaic edges while retaining average local color/luminance.
-            hint = F.avg_pool2d(F.pad(rgb, (4, 4, 4, 4), mode="reflect"), kernel_size=9, stride=1)
             masked_rgb = rgb * (1.0 - mask) + hint * mask
         else:
             masked_rgb = rgb * (1.0 - mask)
@@ -179,15 +181,15 @@ class FFCInpainter(nn.Module):
         m = self.middle(s2)
 
         u1 = self.up1(m)
-        if u1.shape[-2:] != s1.shape[-2:]:
+        if not torch.jit.is_tracing() and u1.shape[-2:] != s1.shape[-2:]:
             u1 = F.interpolate(u1, size=s1.shape[-2:], mode="bilinear", align_corners=False)
         u1 = self.fuse1(torch.cat([u1, s1], dim=1))
 
         u2 = self.up2(u1)
-        if u2.shape[-2:] != s0.shape[-2:]:
+        if not torch.jit.is_tracing() and u2.shape[-2:] != s0.shape[-2:]:
             u2 = F.interpolate(u2, size=s0.shape[-2:], mode="bilinear", align_corners=False)
         u2 = self.fuse2(torch.cat([u2, s0], dim=1))
 
-        pred = torch.sigmoid(self.head(u2))
+        pred = (hint + torch.tanh(self.head(u2))).clamp(0.0, 1.0)
         # Preserve unmasked pixels verbatim.
         return rgb * (1.0 - mask) + pred * mask

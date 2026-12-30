@@ -400,21 +400,21 @@ bool RestorerPipeline::load_segmenter(const std::string& path, ExecutionProvider
   std::lock_guard<std::mutex> lock(mu_);
   mask_history_.clear();
   bool ok = seg_session_.load(path, ep, threads, err);
-  if (!ok) last_error_ = err;
+  last_error_ = ok ? "" : err;
   return ok;
 }
 
 bool RestorerPipeline::load_inpainter(const std::string& path, ExecutionProvider ep, int threads, std::string& err) {
   std::lock_guard<std::mutex> lock(mu_);
   bool ok = inp_session_.load(path, ep, threads, err);
-  if (!ok) last_error_ = err;
+  last_error_ = ok ? "" : err;
   return ok;
 }
 
 bool RestorerPipeline::load_upscaler(const std::string& path, ExecutionProvider ep, int threads, std::string& err) {
   std::lock_guard<std::mutex> lock(mu_);
   bool ok = up_session_.load(path, ep, threads, err);
-  if (!ok) last_error_ = err;
+  last_error_ = ok ? "" : err;
   return ok;
 }
 
@@ -423,6 +423,7 @@ void RestorerPipeline::unload_all() {
   seg_session_.unload();
   inp_session_.unload();
   up_session_.unload();
+  last_error_.clear();
   mask_history_.clear();
   prev_scene_thumb_ = RgbFrame{};
   prev_restored_ = RgbFrame{};

@@ -1,8 +1,12 @@
 #include "ai/ort_engine.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <unordered_map>
+#include <filesystem>
+#include <vector>
+
+#include "core/paths.hpp"
 
 #if HAVE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
@@ -13,7 +17,6 @@ namespace clearview {
 namespace {
 
 #if HAVE_ONNXRUNTIME
-// IEEE-754 float32 <-> float16 conversion for FP16 ONNX models.
 uint16_t float32_to_fp16(float value) {
   uint32_t bits = 0;
   std::memcpy(&bits, &value, sizeof(bits));
@@ -61,8 +64,62 @@ float fp16_to_float32(uint16_t h) {
 }
 
 Ort::Env& shared_ort_env() {
-  static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "ClearView");
+  static Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "ClearView");
   return env;
+}
+
+const char* ep_label(ExecutionProvider ep) {
+  switch (ep) {
+    case ExecutionProvider::CUDA:
+      return "CUDA";
+    case ExecutionProvider::TensorRT:
+      return "TensorRT";
+    case ExecutionProvider::ROCm:
+      return "ROCm";
+    case ExecutionProvider::MIGraphX:
+      return "MIGraphX";
+    case ExecutionProvider::CPU:
+    default:
+      return "CPU";
+  }
+}
+
+void configure_provider(Ort::SessionOptions& opts, ExecutionProvider ep) {
+  if (ep == ExecutionProvider::TensorRT) {
+    std::filesystem::create_directories("/tmp/clearview_trt_cache");
+    OrtTensorRTProviderOptions trt_opts{};
+    trt_opts.device_id = 0;
+    trt_opts.trt_fp16_enable = 1;
+    trt_opts.trt_max_workspace_size = 1ULL << 30;  // 1 GB workspace (safe on 8 GB RTX 5060)
+    trt_opts.trt_engine_cache_enable = 1;
+    trt_opts.trt_engine_cache_path = "/tmp/clearview_trt_cache";
+    opts.AppendExecutionProvider_TensorRT(trt_opts);
+
+    // Pair TensorRT with CUDA fallback for any non-TRT subgraphs.
+    OrtCUDAProviderOptions cuda_opts{};
+    cuda_opts.device_id = 0;
+    cuda_opts.arena_extend_strategy = 1;  // kSameAsRequested (prevents 8 GB VRAM over-allocation)
+    cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
+    opts.AppendExecutionProvider_CUDA(cuda_opts);
+  } else if (ep == ExecutionProvider::CUDA) {
+    OrtCUDAProviderOptions cuda_opts{};
+    cuda_opts.device_id = 0;
+    cuda_opts.arena_extend_strategy = 1;  // kSameAsRequested (8 GB RTX 5060 friendly)
+    cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
+    opts.AppendExecutionProvider_CUDA(cuda_opts);
+  } else if (ep == ExecutionProvider::MIGraphX) {
+    OrtMIGraphXProviderOptions mgx_opts{};
+    mgx_opts.device_id = 0;
+    mgx_opts.migraphx_fp16_enable = 1;
+    mgx_opts.migraphx_mem_limit = SIZE_MAX;
+    mgx_opts.migraphx_arena_extend_strategy = 1;
+    opts.AppendExecutionProvider_MIGraphX(mgx_opts);
+  } else if (ep == ExecutionProvider::ROCm) {
+    OrtROCMProviderOptions rocm_opts{};
+    rocm_opts.device_id = 0;
+    rocm_opts.arena_extend_strategy = 1;  // kSameAsRequested (16 GB shared DDR5 friendly)
+    opts.AppendExecutionProvider_ROCM(rocm_opts);
+  }
 }
 #endif
 
@@ -112,11 +169,12 @@ void OrtModelSession::unload() {
   impl_->loaded = false;
 }
 
-bool OrtModelSession::load(const std::string& onnx_path,
+bool OrtModelSession::load(const std::string& raw_onnx_path,
                            ExecutionProvider preferred_ep,
                            int cpu_threads,
                            std::string& out_error) {
   unload();
+  const std::string onnx_path = normalize_media_uri(raw_onnx_path);
   if (onnx_path.empty()) {
     out_error = "Empty ONNX model path.";
     return false;
@@ -125,68 +183,79 @@ bool OrtModelSession::load(const std::string& onnx_path,
 #if !HAVE_ONNXRUNTIME
   (void)preferred_ep;
   (void)cpu_threads;
-  out_error = "Built without ONNX Runtime SDK (re-run CMake with -DONNXRUNTIME_ROOT=...).";
+  out_error = "Built without ONNX Runtime SDK (run: bash native/scripts/setup_onnxruntime.sh).";
   return false;
 #else
-  try {
-    Ort::SessionOptions opts;
-    opts.SetIntraOpNumThreads(std::max(1, cpu_threads));
-    opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-
-    auto try_ep = [&](const std::string& ep_name) -> bool {
-      try {
-        std::unordered_map<std::string, std::string> ep_opts;
-        opts.AppendExecutionProvider(ep_name, ep_opts);
-        impl_->provider = ep_name;
-        return true;
-      } catch (const Ort::Exception&) {
-        return false;
-      }
-    };
-
-    impl_->provider = "CPU";
-    if (preferred_ep == ExecutionProvider::Auto) {
-      if (!try_ep("MIGraphX")) {
-        try_ep("ROCM");
-      }
-    } else if (preferred_ep == ExecutionProvider::MIGraphX) {
-      try_ep("MIGraphX");
-    } else if (preferred_ep == ExecutionProvider::ROCm) {
-      try_ep("ROCM");
-    }
-
-    impl_->session = std::make_unique<Ort::Session>(shared_ort_env(), onnx_path.c_str(), opts);
-
-    Ort::AllocatorWithDefaultOptions alloc;
-    const size_t n_in = impl_->session->GetInputCount();
-    const size_t n_out = impl_->session->GetOutputCount();
-    if (n_in == 0 || n_out == 0) {
-      out_error = "ONNX model has no inputs or outputs.";
-      unload();
-      return false;
-    }
-
-    for (size_t i = 0; i < n_in; ++i) {
-      auto name = impl_->session->GetInputNameAllocated(i, alloc);
-      impl_->input_names.emplace_back(name.get());
-      auto type_info = impl_->session->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo();
-      impl_->input_types.push_back(type_info.GetElementType());
-    }
-    for (size_t i = 0; i < n_out; ++i) {
-      auto name = impl_->session->GetOutputNameAllocated(i, alloc);
-      impl_->output_names.emplace_back(name.get());
-    }
-    impl_->output_type = impl_->session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetElementType();
-    impl_->fp16 = (!impl_->input_types.empty() &&
-                   impl_->input_types[0] == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
-    impl_->path = onnx_path;
-    impl_->loaded = true;
-    return true;
-  } catch (const std::exception& e) {
-    out_error = std::string("Failed to load ONNX model: ") + e.what();
-    unload();
+  if (!std::filesystem::exists(onnx_path)) {
+    out_error = "ONNX file not found: " + onnx_path + " (run scripts/export_onnx.py first)";
     return false;
   }
+
+  std::vector<ExecutionProvider> candidates;
+  if (preferred_ep == ExecutionProvider::Auto) {
+    const auto avail = Ort::GetAvailableProviders();
+    const auto has_ep = [&avail](const char* name) {
+      return std::find(avail.begin(), avail.end(), name) != avail.end();
+    };
+    if (has_ep("CUDAExecutionProvider")) candidates.push_back(ExecutionProvider::CUDA);
+    if (has_ep("ROCMExecutionProvider")) candidates.push_back(ExecutionProvider::ROCm);
+    if (has_ep("MIGraphXExecutionProvider")) candidates.push_back(ExecutionProvider::MIGraphX);
+    candidates.push_back(ExecutionProvider::CPU);
+  } else if (preferred_ep == ExecutionProvider::CPU) {
+    candidates = {ExecutionProvider::CPU};
+  } else {
+    // Always include CPU as final fallback so a missing GPU library never bricks model loading.
+    candidates = {preferred_ep, ExecutionProvider::CPU};
+  }
+
+  std::string last_ep_err;
+  for (ExecutionProvider ep : candidates) {
+    try {
+      Ort::SessionOptions opts;
+      opts.SetIntraOpNumThreads(std::max(1, cpu_threads));
+      opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+      configure_provider(opts, ep);
+
+      auto sess = std::make_unique<Ort::Session>(shared_ort_env(), onnx_path.c_str(), opts);
+
+      Ort::AllocatorWithDefaultOptions alloc;
+      const size_t n_in = sess->GetInputCount();
+      const size_t n_out = sess->GetOutputCount();
+      if (n_in == 0 || n_out == 0) {
+        out_error = "ONNX model has no inputs or outputs: " + onnx_path;
+        unload();
+        return false;
+      }
+
+      impl_->input_names.clear();
+      impl_->output_names.clear();
+      impl_->input_types.clear();
+      for (size_t i = 0; i < n_in; ++i) {
+        auto name = sess->GetInputNameAllocated(i, alloc);
+        impl_->input_names.emplace_back(name.get());
+        auto type_info = sess->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo();
+        impl_->input_types.push_back(type_info.GetElementType());
+      }
+      for (size_t i = 0; i < n_out; ++i) {
+        auto name = sess->GetOutputNameAllocated(i, alloc);
+        impl_->output_names.emplace_back(name.get());
+      }
+      impl_->output_type = sess->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetElementType();
+      impl_->fp16 = (!impl_->input_types.empty() &&
+                     impl_->input_types[0] == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+      impl_->session = std::move(sess);
+      impl_->provider = ep_label(ep);
+      impl_->path = onnx_path;
+      impl_->loaded = true;
+      return true;
+    } catch (const std::exception& e) {
+      last_ep_err = e.what();
+    }
+  }
+
+  out_error = "Failed to load " + onnx_path + ": " + last_ep_err;
+  unload();
+  return false;
 #endif
 }
 
@@ -213,7 +282,6 @@ bool OrtModelSession::run(const std::vector<TensorF32>& inputs,
     std::vector<Ort::Value> ort_inputs;
     ort_inputs.reserve(inputs.size());
 
-    // Keep temporary FP16 buffers alive for the duration of Run().
     std::vector<std::vector<uint16_t>> fp16_buffers(inputs.size());
     std::vector<const char*> in_name_ptrs;
     std::vector<const char*> out_name_ptrs;
@@ -269,7 +337,7 @@ bool OrtModelSession::run(const std::vector<TensorF32>& inputs,
     }
     return true;
   } catch (const std::exception& e) {
-    out_error = std::string("ONNX inference failed: ") + e.what();
+    out_error = std::string("ONNX inference failed (") + impl_->provider + "): " + e.what();
     return false;
   }
 #endif

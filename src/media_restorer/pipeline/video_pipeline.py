@@ -170,41 +170,61 @@ def _encode_png_sequence(
     has_audio: bool,
     cfg: AppConfig,
 ) -> None:
-    is_vaapi = cfg.video.codec.endswith("_vaapi")
-    cmd = ["ffmpeg", "-y", "-v", "error"]
-    if is_vaapi:
-        cmd += ["-vaapi_device", "/dev/dri/renderD128"]
-    cmd += [
-        "-framerate",
-        f"{out_fps:.6f}",
-        "-i",
-        str(frames_dir / "frame_%08d.png"),
-    ]
-    if has_audio:
-        cmd += ["-i", str(orig_video), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
-
-    if is_vaapi:
+    def _build_cmd(codec: str) -> list[str]:
+        is_vaapi = codec.endswith("_vaapi")
+        is_nvenc = codec.endswith("_nvenc")
+        cmd = ["ffmpeg", "-y", "-v", "error"]
+        if is_vaapi:
+            cmd += ["-vaapi_device", "/dev/dri/renderD128"]
         cmd += [
-            "-vf",
-            "format=nv12,hwupload",
-            "-c:v",
-            cfg.video.codec,
-            "-qp",
-            str(cfg.video.crf),
-            str(output_path),
+            "-framerate",
+            f"{out_fps:.6f}",
+            "-i",
+            str(frames_dir / "frame_%08d.png"),
         ]
-    else:
-        cmd += [
-            "-c:v",
-            cfg.video.codec,
-            "-crf",
-            str(cfg.video.crf),
-            "-pix_fmt",
-            cfg.video.pix_fmt,
-            str(output_path),
-        ]
+        if has_audio:
+            cmd += ["-i", str(orig_video), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+        if is_vaapi:
+            cmd += [
+                "-vf",
+                "format=nv12,hwupload",
+                "-c:v",
+                codec,
+                "-qp",
+                str(cfg.video.crf),
+                str(output_path),
+            ]
+        elif is_nvenc:
+            cmd += [
+                "-c:v",
+                codec,
+                "-preset",
+                "p5",
+                "-rc",
+                "vbr",
+                "-cq",
+                str(cfg.video.crf),
+                "-pix_fmt",
+                cfg.video.pix_fmt,
+                str(output_path),
+            ]
+        else:
+            cmd += [
+                "-c:v",
+                codec,
+                "-crf",
+                str(cfg.video.crf),
+                "-pix_fmt",
+                cfg.video.pix_fmt,
+                str(output_path),
+            ]
+        return cmd
+
+    proc = subprocess.run(_build_cmd(cfg.video.codec), capture_output=True, text=True)
+    if proc.returncode != 0 and cfg.video.codec != "libx264":
+        print(f"[VideoPipeline] Hardware encoder '{cfg.video.codec}' unavailable; falling back to libx264.")
+        proc = subprocess.run(_build_cmd("libx264"), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg encode failed ({cfg.video.codec}): {proc.stderr[-400:]}")
 

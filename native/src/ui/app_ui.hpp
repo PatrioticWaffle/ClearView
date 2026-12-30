@@ -21,6 +21,7 @@ class AppUI {
   void render_frame();
 
  private:
+  void autoload_available_models();
   void update_textures(const ProcessedFrame& pf);
   void paint_brush_at(int cx, int cy, int radius, uint8_t value);
   void render_top_bar(const EngineTelemetry& tele);

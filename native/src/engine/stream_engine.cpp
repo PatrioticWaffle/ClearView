@@ -28,7 +28,7 @@ bool StreamEngine::open_source(const std::string& uri, const PipelineConfig& cfg
 
   {
     std::lock_guard<std::mutex> rlock(reader_mu_);
-    if (!reader_.open(uri, cfg.use_vaapi_decode, out_error)) {
+    if (!reader_.open(uri, cfg.use_hw_decode, out_error)) {
       std::lock_guard<std::mutex> tlock(tele_mu_);
       telemetry_.status_text = out_error;
       return false;

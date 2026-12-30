@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "imgui.h"
+#include "media/image_writer.hpp"
 
 namespace clearview {
 
@@ -84,6 +85,8 @@ AppUI::AppUI(StreamEngine& engine) : engine_(engine) {
   copy_to_buf("../onnx_models/inpainter.onnx", inp_path_buf_.data(), inp_path_buf_.size());
   copy_to_buf("../onnx_models/upscaler_4x.onnx", up_path_buf_.data(), up_path_buf_.size());
   copy_to_buf(cfg_.export_path, export_path_buf_.data(), export_path_buf_.size());
+  copy_to_buf("clearview_restored.png", image_export_path_buf_.data(), image_export_path_buf_.size());
+  copy_to_buf("clearview_mask.png", mask_export_path_buf_.data(), mask_export_path_buf_.size());
 }
 
 AppUI::~AppUI() {
@@ -118,6 +121,7 @@ void AppUI::set_initial_source(const std::string& uri) {
   std::string err;
   if (!engine_.open_source(uri, cfg_, err)) {
     ui_notice_ = err;
+    ui_notice_is_error_ = true;
   }
 }
 
@@ -126,12 +130,13 @@ void AppUI::update_textures(const ProcessedFrame& pf) {
   upload_rgb_texture(tex_restored_, rest_w_, rest_h_, pf.restored);
   upload_mask_overlay_texture(tex_mask_, mask_w_, mask_h_, pf.mask);
   last_timings_ = pf.timings;
+  last_processed_ = pf;
 }
 
 void AppUI::render_top_bar(const EngineTelemetry& tele) {
   ImGui::BeginChild("TopBar", ImVec2(0, 78), true);
 
-  ImGui::TextUnformatted("Source (File / RTSP / HLS / HTTP):");
+  ImGui::TextUnformatted("Source (Image / Video / RTSP / HLS):");
   ImGui::SameLine();
   ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 320.0f);
   bool enter = ImGui::InputText("##uri", uri_buf_.data(), uri_buf_.size(), ImGuiInputTextFlags_EnterReturnsTrue);
@@ -357,7 +362,32 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
     }
   }
 
-  if (ImGui::CollapsingHeader("Stream / File Export (VAAPI)", ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (ImGui::CollapsingHeader("Image Export (PNG / JPG)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::InputText("Image Out", image_export_path_buf_.data(), image_export_path_buf_.size());
+    if (ImGui::Button("Save Restored Image", ImVec2(-1, 0))) {
+      std::string err;
+      if (save_rgb_image(last_processed_.restored, image_export_path_buf_.data(), err)) {
+        ui_notice_ = std::string("Saved image -> ") + image_export_path_buf_.data();
+        ui_notice_is_error_ = false;
+      } else {
+        ui_notice_ = err;
+        ui_notice_is_error_ = true;
+      }
+    }
+    ImGui::InputText("Mask Out", mask_export_path_buf_.data(), mask_export_path_buf_.size());
+    if (ImGui::Button("Save Mask PNG", ImVec2(-1, 0))) {
+      std::string err;
+      if (save_mask_image(last_processed_.mask, mask_export_path_buf_.data(), err)) {
+        ui_notice_ = std::string("Saved mask -> ") + mask_export_path_buf_.data();
+        ui_notice_is_error_ = false;
+      } else {
+        ui_notice_ = err;
+        ui_notice_is_error_ = true;
+      }
+    }
+  }
+
+  if (ImGui::CollapsingHeader("Video / Stream Export (VAAPI)", ImGuiTreeNodeFlags_DefaultOpen)) {
     ImGui::InputText("Output", export_path_buf_.data(), export_path_buf_.size());
     const char* codecs[] = {"h264_vaapi", "hevc_vaapi", "libx264"};
     static int codec_idx = 0;
@@ -374,6 +404,7 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
         std::string err;
         if (!engine_.start_recording(export_path_buf_.data(), codecs[codec_idx], cfg_.export_quality, err)) {
           ui_notice_ = err;
+          ui_notice_is_error_ = true;
         } else {
           ui_notice_.clear();
           engine_.set_playing(true);
@@ -393,7 +424,8 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
 
   if (!ui_notice_.empty()) {
     ImGui::Separator();
-    ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", ui_notice_.c_str());
+    ImVec4 col = ui_notice_is_error_ ? ImVec4(1.0f, 0.45f, 0.35f, 1.0f) : ImVec4(0.35f, 0.90f, 0.55f, 1.0f);
+    ImGui::TextColored(col, "%s", ui_notice_.c_str());
   }
 
   ImGui::EndChild();

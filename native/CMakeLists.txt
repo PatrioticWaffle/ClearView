@@ -78,6 +78,7 @@ add_executable(clearview
   src/main.cpp
   src/media/video_reader.cpp
   src/media/video_writer.cpp
+  src/media/image_writer.cpp
   src/ai/ort_engine.cpp
   src/ai/restorer_pipeline.cpp
   src/engine/stream_engine.cpp

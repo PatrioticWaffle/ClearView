@@ -34,6 +34,8 @@ class AppUI {
   std::array<char, 1024> inp_path_buf_{};
   std::array<char, 1024> up_path_buf_{};
   std::array<char, 1024> export_path_buf_{};
+  std::array<char, 1024> image_export_path_buf_{};
+  std::array<char, 1024> mask_export_path_buf_{};
 
   // Viewport OpenGL textures
   GLuint tex_orig_ = 0;
@@ -49,8 +51,10 @@ class AppUI {
   bool show_mask_overlay_ = false;
   bool dragging_split_ = false;
 
+  ProcessedFrame last_processed_;
   StageTimingsMs last_timings_;
   std::string ui_notice_;
+  bool ui_notice_is_error_ = false;
 };
 
 }  // namespace clearview

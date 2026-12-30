@@ -22,7 +22,7 @@ The installer detects the OS and GPU and sets everything up to match:
 | Machine | PyTorch | Preset | Notes |
 | :--- | :--- | :--- | :--- |
 | AMD Radeon with 8 GB+ VRAM (e.g. RX 7800 XT 16 GB) | ROCm 7.2 | `default.yaml` | A Ryzen desktop iGPU is hidden with `ROCR_VISIBLE_DEVICES` |
-| AMD Radeon 780M / 760M iGPU (gfx1103) | ROCm 7.2 | `ryzen_780m_laptop.yaml` | Sets `HSA_OVERRIDE_GFX_VERSION=11.0.0` |
+| AMD Radeon 780M / 760M iGPU (gfx1103) | CPU | `ryzen_780m_laptop.yaml` | ROCm hangs this GPU on real models. `--gpu amd` forces ROCm (sets `HSA_OVERRIDE_GFX_VERSION=11.0.0` and `MIOPEN_FIND_MODE=FAST`) |
 | NVIDIA RTX with 10 GB VRAM or less (e.g. RTX 5060 8 GB) | CUDA 12.8 / 13.0 / 13.2 (newest the driver supports) | `fedora_rtx5060.yaml` | FP16 ONNX, `hevc_nvenc` |
 | NVIDIA RTX with more VRAM | as above | `default.yaml` | `hevc_nvenc` |
 | No supported GPU | CPU | `ryzen_780m_laptop.yaml` | |

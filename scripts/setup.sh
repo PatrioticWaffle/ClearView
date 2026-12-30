@@ -122,9 +122,19 @@ detect_amd
 detect_nvidia
 
 GPU="$GPU_CHOICE"
+CPU_REASON=""
 if [[ "$GPU" == "auto" ]]; then
   if (( NV_PRESENT )); then GPU="nvidia"
-  elif [[ -n "$AMD_GFX" ]]; then GPU="amd"
+  elif [[ -n "$AMD_GFX" ]]; then
+    case "$AMD_GFX" in
+      # Radeon 780M / 760M: with the gfx1100 override, ROCm 7.2 PyTorch passes small tests but real
+      # models (Real-ESRGAN) hit "HW Exception ... GPU Hang" in bf16 and fp32 alike. CPU is stable.
+      gfx1103)
+        GPU="cpu"
+        CPU_REASON="AMD $AMD_GFX is unstable under ROCm (GPU hangs on real models); using CPU. Force ROCm with --gpu amd."
+        ;;
+      *) GPU="amd" ;;
+    esac
   else GPU="cpu"
   fi
 fi
@@ -166,6 +176,7 @@ case "$GPU" in
     ;;
   cpu)
     TORCH_INDEX="cpu"; ORT_MODE="cpu"; PRESET="configs/ryzen_780m_laptop.yaml"; GPU_DESC="none (CPU only)"
+    [[ -n "$CPU_REASON" ]] && GPU_DESC="CPU only (AMD $AMD_GFX present but not used)"
     ;;
   *) die "Unknown --gpu value: $GPU (use auto, amd, nvidia or cpu)" ;;
 esac
@@ -175,6 +186,7 @@ say "OS:            $OS_NAME ($OS_FAMILY)"
 say "GPU:           $GPU_DESC"
 say "PyTorch build: $TORCH_INDEX"
 say "Preset:        $PRESET -> configs/local.yaml"
+[[ -n "$CPU_REASON" ]] && say "Note:          $CPU_REASON"
 (( DRY_RUN )) && say "Dry run: printing commands only, nothing will change."
 
 PY_SYS="$(command -v python3 || true)"
@@ -244,6 +256,15 @@ VENV="$REPO_ROOT/.venv"
 PY="$VENV/bin/python"
 [[ -x "$PY" ]] || run python3 -m venv "$VENV"
 
+# pip unpacks wheels under $TMPDIR. Debian 13 and Fedora mount /tmp as a RAM-backed tmpfs (half of RAM),
+# which the ~6 GB ROCm wheel overflows ("No space left on device"), so give pip disk-backed temp space.
+PIP_TMP="${XDG_CACHE_HOME:-$HOME/.cache}/clearview/pip-tmp"
+if (( ! DRY_RUN )); then
+  mkdir -p "$PIP_TMP"
+  export TMPDIR="$PIP_TMP"
+  trap 'rm -rf "$PIP_TMP"' EXIT
+fi
+
 CURRENT_TORCH=""
 [[ -x "$PY" ]] && CURRENT_TORCH="$("$PY" -c 'import torch; print(torch.__version__)' 2>/dev/null || true)"
 if [[ "$CURRENT_TORCH" == *"+$TORCH_INDEX" ]]; then
@@ -272,6 +293,12 @@ export CLEARVIEW_CONFIG=\"$REPO_ROOT/configs/local.yaml\""
 export HSA_OVERRIDE_GFX_VERSION=$HSA_OVERRIDE"
 [[ -n "$ROCR_DEVICES" ]] && ENV_CONTENT+="
 export ROCR_VISIBLE_DEVICES=$ROCR_DEVICES"
+# On Radeon iGPUs (e.g. 780M) MIOpen's kernel benchmarking reads back invalid timings and can abort
+# the process mid-convolution; FAST find mode picks kernels without benchmarking.
+if [[ "$GPU" == "amd" ]] && { [[ -n "$HSA_OVERRIDE" ]] || (( AMD_VRAM_MB < 8192 )); }; then
+  ENV_CONTENT+="
+export MIOPEN_FIND_MODE=FAST"
+fi
 if (( DRY_RUN )); then
   printf '  + write %s:\n%s\n' "$ENV_FILE" "$(sed 's/^/      /' <<<"$ENV_CONTENT")"
 else
@@ -373,10 +400,17 @@ if ok:
     print(f"[ClearView] Device 0: {p.name} {arch} {p.total_memory / 2**30:.1f} GiB")
     x = torch.randn(256, 256, device="cuda")
     print(f"[ClearView] Test matmul on GPU: OK (sum={float((x @ x).sum()):.1f})")
+    # Convolutions go through cuDNN / MIOpen, a separate library that can fail where matmul works,
+    # so exercise one in every precision the presets may use.
+    for dt in (torch.float32, torch.float16, torch.bfloat16):
+        conv = torch.nn.Conv2d(3, 32, 3, padding=1).cuda().to(dt)
+        y = conv(torch.rand(1, 3, 64, 64, device="cuda", dtype=dt))
+        torch.cuda.synchronize()
+        print(f"[ClearView] Test conv2d on GPU ({str(dt).removeprefix('torch.')}): OK")
 sys.exit(0 if ok or want == "cpu" else 1)
 PYEOF
   then
-    warn "PyTorch can't see the GPU, so the Python pipeline will run on CPU."
+    warn "PyTorch can't use the GPU properly (see the error above), so GPU processing may fail or fall back to CPU."
     if [[ "$GPU" == "amd" ]]; then
       warn "If setup just added you to the render/video groups, log out and back in (or reboot), then run: clearview-test"
     fi

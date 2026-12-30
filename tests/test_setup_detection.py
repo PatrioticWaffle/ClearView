@@ -39,7 +39,7 @@ esac
 
 @unittest.skipUnless(shutil.which("bash"), "bash not available")
 class TestSetupDetection(unittest.TestCase):
-    def _run(self, os_release: str, amd_nodes=(), lspci: str = "", nvidia_smi: str | None = None):
+    def _run(self, os_release: str, amd_nodes=(), lspci: str = "", nvidia_smi: str | None = None, extra_args=()):
         """amd_nodes: iterable of (gfx_target_version, render_minor, vram_mib). Returns (rc, output)."""
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -80,18 +80,31 @@ class TestSetupDetection(unittest.TestCase):
                 CLEARVIEW_DRM_CLASS=str(drm),
             )
             proc = subprocess.run(
-                ["bash", str(SETUP), "--dry-run", "--no-system"],
+                ["bash", str(SETUP), "--dry-run", "--no-system", *extra_args],
                 env=env, capture_output=True, text=True, timeout=120, check=False,
             )
         return proc.returncode, ANSI.sub("", proc.stdout + proc.stderr)
 
-    def test_radeon_780m_laptop_debian(self) -> None:
+    def test_radeon_780m_laptop_debian_uses_cpu(self) -> None:
+        # ROCm hangs the 780M on real models, so auto-detection falls back to CPU PyTorch.
         rc, out = self._run(DEBIAN, amd_nodes=[(110003, 128, 512)], lspci=LSPCI_AMD)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CPU only (AMD gfx1103 present but not used)", out)
+        self.assertIn("PyTorch build: cpu", out)
+        self.assertIn("Force ROCm with --gpu amd", out)
+        self.assertIn("configs/ryzen_780m_laptop.yaml", out)
+        self.assertNotIn("HSA_OVERRIDE_GFX_VERSION", out)
+        self.assertNotIn("PyTorch build: rocm", out)
+        self.assertIn("setup_onnxruntime.sh --cpu", out)
+
+    def test_radeon_780m_forced_rocm(self) -> None:
+        rc, out = self._run(DEBIAN, amd_nodes=[(110003, 128, 512)], lspci=LSPCI_AMD, extra_args=["--gpu", "amd"])
         self.assertEqual(rc, 0, out)
         self.assertIn("AMD gfx1103", out)
         self.assertIn("PyTorch build: rocm7.2", out)
         self.assertIn("configs/ryzen_780m_laptop.yaml", out)
         self.assertIn("export HSA_OVERRIDE_GFX_VERSION=11.0.0", out)
+        self.assertIn("export MIOPEN_FIND_MODE=FAST", out)  # MIOpen benchmarking aborts on iGPUs
         self.assertNotIn("ROCR_VISIBLE_DEVICES", out)
         self.assertIn("setup_onnxruntime.sh --rocm", out)
 
@@ -103,6 +116,7 @@ class TestSetupDetection(unittest.TestCase):
         self.assertIn("configs/default.yaml", out)
         self.assertIn("export ROCR_VISIBLE_DEVICES=1", out)   # hide the iGPU
         self.assertNotIn("HSA_OVERRIDE_GFX_VERSION", out)     # RX 7800 XT is natively supported
+        self.assertNotIn("MIOPEN_FIND_MODE", out)              # keep full kernel tuning on a dGPU
 
     def test_rtx_5060_fedora(self) -> None:
         rc, out = self._run(

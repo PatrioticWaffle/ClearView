@@ -11,9 +11,9 @@ dist/
 venv/
 
 # Local media, datasets, checkpoints, and outputs
-data/
-checkpoints/
-outputs/
+/data/
+/checkpoints/
+/outputs/
 *.pt
 *.pth
 *.safetensors

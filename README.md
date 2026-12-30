@@ -96,31 +96,52 @@ python -m media_restorer.training.train_upscaler \
 
 ---
 
-## 4. Project Layout
+## 4. Native C++20 Desktop App (Streaming, Split-Screen Preview & VAAPI Export)
+
+ClearView includes a lightweight native desktop app (`native/`) built in **C++20 + Dear ImGui (SDL2/OpenGL3) + FFmpeg (`libav*`) + ONNX Runtime** for local videos, images, and live **RTSP / HLS / HTTP** streams:
+
+```bash
+# 1. Install Debian 13 build libraries
+sudo apt update && sudo apt install -y \
+  build-essential cmake pkg-config git \
+  libsdl2-dev libgl1-mesa-dev \
+  libavformat-dev libavcodec-dev libswscale-dev libavutil-dev \
+  mesa-va-drivers vainfo
+
+# 2. Export ClearView (or Spandrel) weights to ONNX from your Python venv
+python scripts/export_onnx.py --model all --config configs/ryzen_780m_laptop.yaml --output-dir onnx_models --fp16
+
+# 3. Build & run ClearView Native (see native/README.md to link ONNX Runtime ROCm/MIGraphX)
+cd native
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+# With ONNX Runtime SDK:
+# cmake -B build -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_ROOT=/path/to/onnxruntime
+cmake --build build -j"$(nproc)"
+./build/clearview
+```
+
+---
+
+## 5. Project Layout
 
 ```text
-configs/default.yaml                # 16 GB ROCm defaults for inference & training
-src/media_restorer/
-  config.py                         # Typed dataclasses & YAML loader
-  utils/device.py                   # ROCm/CUDA autocast (bf16/fp16) & VRAM cleanup
-  utils/image_ops.py                # ROI cropping, feather blending, tiling, temporal mask smoothing
-  data/degradations.py              # On-the-fly mosaic/bar/blur + codec/SR degradation pipeline
-  data/dataset.py                   # PyTorch Image & Video clip datasets
-  models/segmenter.py               # Model A: Frequency-Aware UNet Segmenter
-  models/inpainter.py               # Model B: FFC-UNet Inpainter (Fast Fourier Convolutions)
-  models/upscaler.py                # Model C: Compact SPAN-like Upscaler + Spandrel wrapper
-  models/losses.py                  # BCE+Dice, Masked L1, Charbonnier, PatchGAN
-  pipeline/stages.py                # Offloadable Stage 1 / Stage 2 / Stage 3 wrappers
-  pipeline/image_pipeline.py        # Image & batch directory processor
-  pipeline/video_pipeline.py        # Chunked FFmpeg streaming video pipeline
-  training/                         # Standalone 16 GB VRAM trainers for Models A, B, and C
-scripts/                            # CLI runner & synthetic dataset visual previewer
+configs/
+  default.yaml                      # Desktop 16 GB ROCm defaults
+  ryzen_780m_laptop.yaml            # Debian 13 + Ryzen 7 250 / Radeon 780M (16 GB shared DDR5)
+native/                             # Native C++20 desktop app (Dear ImGui + FFmpeg + ONNX Runtime)
+  CMakeLists.txt
+  src/media/                        # Native libavformat/libavcodec/VAAPI reader & writer
+  src/ai/                           # ONNX Runtime engine (MIGraphX/ROCm/CPU) + 3-stage ROI/tiled pipeline
+  src/engine/                       # Async streaming, playback, seeking, and live recording worker
+  src/ui/                           # Interactive Before/After split-screen wipe & mask overlay UI
+src/media_restorer/                 # Python ROCm training & CLI inference package
+scripts/                            # CLI runner, dataset previewer, and ONNX exporter (export_onnx.py)
 tests/                              # Smoke tests
 ```
 
 ---
 
-## 5. ROCm 16 GB VRAM Tuning Tips
-- **Precision:** `bfloat16` is recommended on RDNA3/RDNA4 (RX 7000/9000 series). On RDNA2 (RX 6000 series), switch `runtime.dtype` in `configs/default.yaml` to `float16`.
-- **Video Chunk Size:** `video.chunk_size: 60` holds 60 decoded frames in system RAM per pass (not VRAM). Lower it to `30` if you have 16 GB system RAM on 4K inputs.
-- **Tiled Upscaling:** Reduce `upscaler.tile_size` from `512` to `384` or `256` if using a heavier `spandrel` model like HAT.
+## 6. ROCm 16 GB VRAM Tuning Tips
+- **Precision:** `bfloat16` is recommended on RDNA3/RDNA4 (RX 7000/9000 & Radeon 780M). On RDNA2 (RX 6000 series), switch `runtime.dtype` to `float16`.
+- **16 GB Shared DDR5 Laptops:** Use `configs/ryzen_780m_laptop.yaml` (`chunk_size: 10`, `tile_size: 256`, `h264_vaapi`).
+- **Tiled Upscaling:** Reduce `upscaler.tile_size` to `256` if using heavier `spandrel` models.

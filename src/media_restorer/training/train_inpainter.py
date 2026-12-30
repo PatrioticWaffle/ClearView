@@ -48,6 +48,7 @@ def train(data_dir: Path, output_dir: Path, config_path: Path | None) -> None:
     gen = FFCInpainter(
         base_channels=cfg.inpainter.base_channels,
         num_ffc_blocks=cfg.inpainter.num_ffc_blocks,
+        onnx_safe=cfg.inpainter.onnx_safe,
     ).to(device)
     disc = PatchGANDiscriminator(in_channels=3, base_channels=48).to(device)
     lpips_fn = build_lpips_metric(device)

@@ -106,6 +106,7 @@ class InpainterStage:
         model = FFCInpainter(
             base_channels=self.cfg.base_channels,
             num_ffc_blocks=self.cfg.num_ffc_blocks,
+            onnx_safe=self.cfg.onnx_safe,
         )
         if self.cfg.weights:
             state = torch.load(self.cfg.weights, map_location="cpu", weights_only=True)

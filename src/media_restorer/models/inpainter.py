@@ -46,10 +46,37 @@ class SpectralTransform(nn.Module):
         return self.conv_post(inv)
 
 
-class FFCResBlock(nn.Module):
-    """Residual block combining local 3x3 convolutions with global FFT spectral convolutions."""
+class DilatedContextTransform(nn.Module):
+    """ONNX/MIGraphX-friendly global context branch (no complex FFT ops).
+
+    Combines multi-scale dilated depthwise convolutions with image-wide pooled gating
+    so the inpainter keeps a wide receptive field while exporting cleanly to ONNX opset 17+.
+    """
 
     def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.dw_d2 = nn.Conv2d(channels, channels, kernel_size=3, padding=2, dilation=2, groups=channels, bias=False)
+        self.dw_d4 = nn.Conv2d(channels, channels, kernel_size=3, padding=4, dilation=4, groups=channels, bias=False)
+        self.global_gate = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(channels, channels, kernel_size=1),
+            nn.Sigmoid(),
+        )
+        self.proj = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, kernel_size=1, bias=False),
+            nn.GroupNorm(min(8, channels), channels),
+            nn.SiLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.proj(torch.cat([self.dw_d2(x), self.dw_d4(x)], dim=1))
+        return h * self.global_gate(x)
+
+
+class FFCResBlock(nn.Module):
+    """Residual block combining local 3x3 convolutions with global FFT or ONNX-safe context."""
+
+    def __init__(self, channels: int, onnx_safe: bool = False) -> None:
         super().__init__()
         half = channels // 2
         self.local_branch = nn.Sequential(
@@ -59,8 +86,9 @@ class FFCResBlock(nn.Module):
             nn.Conv2d(half, half, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(min(8, half), half),
         )
+        global_op = DilatedContextTransform(half) if onnx_safe else SpectralTransform(half)
         self.global_branch = nn.Sequential(
-            SpectralTransform(half),
+            global_op,
             nn.GroupNorm(min(8, half), half),
         )
         self.fuse = nn.Sequential(
@@ -80,9 +108,10 @@ class FFCResBlock(nn.Module):
 class FFCInpainter(nn.Module):
     """4-channel [R, G, B, Mask] -> 3-channel RGB restoration/depixelation network."""
 
-    def __init__(self, base_channels: int = 48, num_ffc_blocks: int = 6) -> None:
+    def __init__(self, base_channels: int = 48, num_ffc_blocks: int = 6, onnx_safe: bool = False) -> None:
         super().__init__()
         c = base_channels
+        self.onnx_safe = onnx_safe
 
         self.stem = nn.Sequential(
             nn.Conv2d(4, c, kernel_size=7, padding=3, padding_mode="reflect", bias=False),
@@ -100,7 +129,7 @@ class FFCInpainter(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        self.middle = nn.Sequential(*[FFCResBlock(c * 4) for _ in range(num_ffc_blocks)])
+        self.middle = nn.Sequential(*[FFCResBlock(c * 4, onnx_safe=onnx_safe) for _ in range(num_ffc_blocks)])
 
         self.up1 = nn.Sequential(
             nn.ConvTranspose2d(c * 4, c * 2, kernel_size=4, stride=2, padding=1, bias=False),

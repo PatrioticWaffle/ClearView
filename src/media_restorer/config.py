@@ -34,6 +34,7 @@ class InpainterConfig:
     weights: str | None = None
     base_channels: int = 48
     num_ffc_blocks: int = 6
+    onnx_safe: bool = True
     roi_size: int = 512
     roi_pad: int = 96
     feather_px: int = 15

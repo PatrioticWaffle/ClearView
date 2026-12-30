@@ -14,9 +14,13 @@ venv/
 /data/
 /checkpoints/
 /outputs/
+/onnx_models/
+native/build/
+native/third_party/
 *.pt
 *.pth
 *.safetensors
+*.onnx
 *.mp4
 *.mkv
 *.mov

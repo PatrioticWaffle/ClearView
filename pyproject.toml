@@ -22,6 +22,8 @@ ml = [
     "spandrel>=0.4.0",
     "lpips>=0.1.4",
     "scenedetect>=0.6.4",
+    "onnx>=1.16.0",
+    "onnxscript>=0.2.0",
 ]
 diffusion = [
     "diffusers>=0.30.0",
@@ -36,6 +38,8 @@ all = [
     "spandrel>=0.4.0",
     "lpips>=0.1.4",
     "scenedetect>=0.6.4",
+    "onnx>=1.16.0",
+    "onnxscript>=0.2.0",
     "diffusers>=0.30.0",
     "transformers>=4.44.0",
     "accelerate>=0.33.0",

@@ -51,22 +51,47 @@ def _export(
     opset: int = 17,
     fp16: bool = False,
 ) -> None:
-    module = module.eval().cpu()
+    import importlib.util
+
+    # Tracing FP16 on CPU fails for several PyTorch ops (e.g. bicubic/GroupNorm); trace on ROCm GPU when available.
+    device = torch.device("cuda") if (fp16 and torch.cuda.is_available()) else torch.device("cpu")
+    module = module.eval().to(device)
+    args = tuple(a.to(device) for a in args)
+
+    actual_fp16 = fp16
     if fp16:
-        module = module.half()
-        args = tuple(a.half() for a in args)
+        try:
+            module = module.half()
+            args = tuple(a.half() for a in args)
+            with torch.inference_mode():
+                module(*args)
+        except (NotImplementedError, RuntimeError) as exc:
+            print(f"[export_onnx] FP16 trace unsupported on {device} ({exc}); falling back to FP32.")
+            module = module.float()
+            args = tuple(a.float() for a in args)
+            actual_fp16 = False
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.onnx.export(
-        module,
-        args,
-        str(out_path),
-        input_names=input_names,
-        output_names=output_names,
-        dynamic_axes=dynamic_axes,
-        opset_version=opset,
-        do_constant_folding=True,
-    )
-    print(f"Exported -> {out_path} ({'fp16' if fp16 else 'fp32'}, opset={opset})")
+    has_onnxscript = importlib.util.find_spec("onnxscript") is not None
+    export_kwargs: dict = {
+        "input_names": input_names,
+        "output_names": output_names,
+        "dynamic_axes": dynamic_axes,
+        "opset_version": opset,
+        "do_constant_folding": True,
+    }
+    if not has_onnxscript:
+        # Use legacy TorchScript exporter when onnxscript is not installed.
+        export_kwargs["dynamo"] = False
+
+    with torch.inference_mode():
+        try:
+            torch.onnx.export(module, args, str(out_path), **export_kwargs)
+        except TypeError:
+            # Older PyTorch versions do not accept the dynamo kwarg.
+            export_kwargs.pop("dynamo", None)
+            torch.onnx.export(module, args, str(out_path), **export_kwargs)
+    print(f"Exported -> {out_path} ({'fp16' if actual_fp16 else 'fp32'}, opset={opset}, device={device.type})")
 
 
 def main() -> None:

@@ -7,7 +7,7 @@ A lightweight native desktop app for **real-time video streaming, local video/im
 ## 1. Install Build Dependencies
 
 ### Fedora Linux (NVIDIA RTX 5060)
-Or simply run `bash scripts/setup_fedora_rtx5060.sh` from the repository root!
+Or simply run `bash scripts/setup.sh` from the repository root: it detects Fedora/Debian and NVIDIA/AMD and does all of this.
 ```bash
 # Enable RPM Fusion if needed so full FFmpeg (with NVENC/NVDEC) replaces ffmpeg-free:
 sudo dnf swap -y ffmpeg-free ffmpeg --allowerasing

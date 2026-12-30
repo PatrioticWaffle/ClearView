@@ -14,7 +14,7 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from media_restorer.config import load_config
+from media_restorer.config import default_config_path, load_config
 from media_restorer.models.inpainter import FFCInpainter
 from media_restorer.models.segmenter import FrequencyAwareSegmenter
 from media_restorer.models.upscaler import load_upscaler_model
@@ -113,9 +113,14 @@ def _export(
 def main() -> None:
     p = argparse.ArgumentParser(description="Export ClearView models to ONNX for ClearView Native (C++).")
     p.add_argument("--model", choices=["segmenter", "inpainter", "upscaler", "all"], default="all")
-    p.add_argument("--config", type=Path, default=Path("configs/ryzen_780m_laptop.yaml"))
+    p.add_argument("--config", type=Path, default=default_config_path("configs/ryzen_780m_laptop.yaml"))
     p.add_argument("--output-dir", type=Path, default=Path("onnx_models"))
     p.add_argument("--spandrel-weights", type=Path, default=None, help="Export a Spandrel upscaler (.pth/.safetensors)")
+    p.add_argument(
+        "--upscaler-name",
+        default=None,
+        help="Output filename for the upscaler (default: upscaler_<scale>x.onnx, which ClearView Native loads)",
+    )
     p.add_argument("--opset", type=int, default=17)
     p.add_argument("--fp16", action="store_true", help="Export FP16 weights for faster GPU TensorCore/ROCm inference")
     args = p.parse_args()
@@ -191,7 +196,7 @@ def main() -> None:
         _export(
             up,
             (dummy,),
-            args.output_dir / f"upscaler_{scale}x.onnx",
+            args.output_dir / (args.upscaler_name or f"upscaler_{scale}x.onnx"),
             ["lr"],
             ["sr"],
             {"lr": {2: "h", 3: "w"}, "sr": {2: "h_out", 3: "w_out"}},

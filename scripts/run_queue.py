@@ -11,7 +11,7 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from media_restorer.config import load_config
+from media_restorer.config import default_config_path, load_config
 from media_restorer.pipeline.queue_manager import BatchQueueManager
 
 
@@ -28,7 +28,9 @@ def main() -> None:
     sub.add_parser("reset-failed", help="Re-queue failed jobs as pending")
 
     p_run = sub.add_parser("run", help="Run all pending or crash-interrupted jobs")
-    p_run.add_argument("--config", "-c", type=Path, default=Path("configs/ryzen_780m_laptop.yaml"))
+    p_run.add_argument(
+        "--config", "-c", type=Path, default=default_config_path("configs/ryzen_780m_laptop.yaml")
+    )
 
     args = parser.parse_args()
     mgr = BatchQueueManager(args.queue_file)

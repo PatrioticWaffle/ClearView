@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -213,6 +214,18 @@ def _merge_dataclass(cls: type, data: dict[str, Any] | None):
         return cls()
     valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
     return cls(**valid)
+
+
+def default_config_path(fallback: str | Path | None = None) -> Path | None:
+    """Config to use when none is passed: $CLEARVIEW_CONFIG if set, else ``fallback``.
+
+    scripts/setup.sh writes CLEARVIEW_CONFIG into .clearview-env so each machine picks its own
+    hardware preset (plus downloaded model paths) without passing --config every time.
+    """
+    env = os.environ.get("CLEARVIEW_CONFIG")
+    if env:
+        return Path(env)
+    return Path(fallback) if fallback is not None else None
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:

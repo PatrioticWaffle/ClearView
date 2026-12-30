@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from media_restorer.config import load_config
+from media_restorer.config import default_config_path, load_config
 from media_restorer.pipeline.image_pipeline import process_image_or_folder
 from media_restorer.pipeline.video_pipeline import VIDEO_EXTENSIONS, process_video
 
@@ -17,7 +17,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--input", "-i", type=Path, required=True, help="Input image, folder, or video file")
     parser.add_argument("--output", "-o", type=Path, required=True, help="Output file or directory")
-    parser.add_argument("--config", "-c", type=Path, default=None, help="Path to YAML config")
+    parser.add_argument(
+        "--config",
+        "-c",
+        type=Path,
+        default=default_config_path(),
+        help="Path to YAML config (default: $CLEARVIEW_CONFIG, set per machine by scripts/setup.sh)",
+    )
     parser.add_argument("--mask", type=Path, default=None, help="Optional manual binary mask for a single image")
     parser.add_argument("--save-masks", action="store_true", help="Save predicted occlusion masks for inspection")
     parser.add_argument("--no-segment", action="store_true", help="Disable automatic occlusion detection")

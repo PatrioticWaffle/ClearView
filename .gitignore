@@ -24,3 +24,10 @@ native/third_party/
 *.mp4
 *.mkv
 *.mov
+
+# Per-machine settings written by scripts/setup.sh
+/.clearview-env
+/configs/local.yaml
+
+# Dear ImGui window layout (written by the native app at runtime)
+imgui.ini

@@ -8,77 +8,54 @@ A modular PyTorch + Native C++20 pipeline and custom training scaffold for **2D 
 
 ---
 
-## 1A. 1-Command Setup on Fedora Linux + NVIDIA GeForce RTX 5060 (Blackwell)
-
-For Fedora Workstation (41/42+) with an **NVIDIA GeForce RTX 5060 (8 GB GDDR7, Blackwell `sm_120`, 9th-Gen NVENC)** or RTX 5060 Ti:
+## 1. One-Command Setup (Debian/Ubuntu or Fedora; AMD, NVIDIA, or CPU)
 
 ```bash
 git clone https://github.com/PatrioticWaffle/ClearView.git
 cd ClearView
-
-# Installs RPM Fusion full FFmpeg (NVENC/NVDEC), SDL2/OpenGL/CMake dev packages,
-# PyTorch CUDA 12.8+ (sm_120), onnxruntime-gpu, exports dynamic ONNX models,
-# compiles ClearView Native with CUDA/TensorRT, and installs the `clearview` alias:
-bash scripts/setup_fedora_rtx5060.sh
-
-source ~/.bashrc
-clearview-test     # Verify ONNX Runtime GPU + pipeline
-clearview          # Launch native desktop app from anywhere
+bash scripts/setup.sh --dry-run   # optional: show what it will do on this machine
+bash scripts/setup.sh
 ```
 
-* **RTX 5060 (8 GB GDDR7) preset:** `--config configs/fedora_rtx5060.yaml` (`bfloat16`, `tile_size: 384`, `hevc_nvenc` / `av1_nvenc`).
-  *(If you have the **16 GB RTX 5060 Ti**, you can raise `upscaler.tile_size` to `512` and `video.chunk_size` to `24` in `configs/fedora_rtx5060.yaml`.)*
+The installer detects the OS and GPU and sets everything up to match:
 
----
+| Machine | PyTorch | Preset | Notes |
+| :--- | :--- | :--- | :--- |
+| AMD Radeon with 8 GB+ VRAM (e.g. RX 7800 XT 16 GB) | ROCm 7.2 | `default.yaml` | A Ryzen desktop iGPU is hidden with `ROCR_VISIBLE_DEVICES` |
+| AMD Radeon 780M / 760M iGPU (gfx1103) | ROCm 7.2 | `ryzen_780m_laptop.yaml` | Sets `HSA_OVERRIDE_GFX_VERSION=11.0.0` |
+| NVIDIA RTX with 10 GB VRAM or less (e.g. RTX 5060 8 GB) | CUDA 12.8 / 13.0 / 13.2 (newest the driver supports) | `fedora_rtx5060.yaml` | FP16 ONNX, `hevc_nvenc` |
+| NVIDIA RTX with more VRAM | as above | `default.yaml` | `hevc_nvenc` |
+| No supported GPU | CPU | `ryzen_780m_laptop.yaml` | |
 
-## 1B. Setup on AMD ROCm (Debian 13 / Ryzen 7 250 + Radeon 780M)
+What it does:
+1. Installs missing system packages with `apt` or `dnf` (RPM Fusion's full FFmpeg on Fedora), and adds you to the `render`/`video` groups on AMD.
+2. Creates `.venv` with the matching PyTorch build (replacing a wrong one) and ClearView's dependencies.
+3. Writes `.clearview-env` and `configs/local.yaml` for this machine. Every `clearview*` command loads them, so you don't need `--config`.
+4. Downloads the Real-ESRGAN anime and photo upscalers into `checkpoints/` (`scripts/download_models.py --list` shows them).
+5. Exports ONNX models into `onnx_models/`: `upscaler_4x.onnx` (anime, loaded by default) and `upscaler_4x_photo.onnx`.
+6. Builds ClearView Native against the matching ONNX Runtime and runs its self-test.
+7. Installs the `clearview` command, shell aliases and a desktop launcher, then checks PyTorch can use the GPU.
 
-```bash
-# System dependencies (use Debian's inbox amdgpu driver—do not install Ubuntu amdgpu-dkms)
-sudo apt update && sudo apt install -y \
-  ffmpeg mesa-va-drivers vainfo python3-venv python3-dev libatomic1 libquadmath0 \
-  build-essential cmake pkg-config libsdl2-dev libgl1-mesa-dev \
-  libavformat-dev libavcodec-dev libswscale-dev libavutil-dev zenity
-sudo usermod -aG render,video "$USER"   # log out/in after adding groups
+Options: `--gpu amd|nvidia|cpu` (override detection), `--no-system` (no sudo), `--no-models`, `--no-native`.
 
-git clone https://github.com/PatrioticWaffle/ClearView.git
-cd ClearView
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-
-# 1. Install PyTorch for ROCm (for Ryzen 7 250 / Radeon 780M gfx1103, grab the ROCm pip command from:
-#    https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html )
-
-# 2. Install ClearView and ML/ONNX extras
-pip install -e ".[ml,dev]"
-
-# 3. Export dynamic-shape ONNX models & build Native C++ app with ONNX Runtime linked
-python scripts/export_onnx.py --model all --config configs/ryzen_780m_laptop.yaml --output-dir onnx_models
-bash native/scripts/setup_onnxruntime.sh --rocm
-
-# 4. Install the `clearview` shell alias & desktop launcher
-bash scripts/install_alias.sh
-source ~/.bashrc
-clearview-test
-clearview
-```
-
-* **Desktop 16 GB VRAM:** use `--config configs/default.yaml`
-* **Laptop iGPU (Ryzen 7 250 / Radeon 780M, 16 GB shared DDR5):** use `--config configs/ryzen_780m_laptop.yaml`
+* **Fedora + NVIDIA:** install the driver first (`sudo dnf install -y akmod-nvidia xorg-x11-drv-nvidia-cuda`, then reboot). The installer stops with this hint if the driver is missing.
+* **AMD:** uses Debian's inbox `amdgpu` driver; don't install Ubuntu's `amdgpu-dkms`. If you get added to the `render`/`video` groups, log out and back in before using the GPU.
+* **Re-running** is safe and refreshes `configs/local.yaml`; put lasting changes in the preset it was generated from.
+* **Training on one machine and using the weights on another:** a checkpoint only loads with the same network sizes it was trained with. `default.yaml` and `fedora_rtx5060.yaml` match each other, but `ryzen_780m_laptop.yaml` uses smaller `segmenter`/`inpainter` networks.
 
 ---
 
 ## 2. Shell Aliases (`clearview`)
 
-Running `bash scripts/install_alias.sh` adds `~/.local/bin/clearview`, a desktop app entry, and shell aliases to `~/.bashrc` / `~/.zshrc` so you can run ClearView from any directory:
+`scripts/setup.sh` runs `bash scripts/install_alias.sh`, which adds `~/.local/bin/clearview`, a desktop app entry, and shell aliases to `~/.bashrc` / `~/.zshrc` so you can run ClearView from any directory:
 
 | Command | Description |
 | :--- | :--- |
 | `clearview` | Launch the native C++20 desktop GUI (auto-loads `onnx_models/*.onnx`) |
 | `clearview path/to/media.mp4` | Open an image, video, or `rtsp://` / `.m3u8` stream directly in the GUI |
 | `clearview-test` | Run headless diagnostic self-test (`HAVE_ONNXRUNTIME`, model loading, inference) |
-| `clearview-cli -i in.png -o out.png -c configs/fedora_rtx5060.yaml` | Run the full Python restoration/upscaling pipeline from any folder |
+| `clearview-cli -i in.png -o out.png` | Run the full Python restoration/upscaling pipeline from any folder (uses this machine's `configs/local.yaml`) |
+| `clearview-models --list` | List or download the pretrained models |
 | `clearview-queue add ./inputs -o ./outputs` | Add a folder of images/videos to the crash-resilient batch queue |
 | `clearview-export-onnx --model all --config configs/fedora_rtx5060.yaml` | Re-export trained PyTorch or `spandrel` checkpoints to `onnx_models/` |
 
@@ -161,7 +138,9 @@ src/media_restorer/                 # Python training & CLI inference package
 scripts/
   clearview-launch.sh               # Smart CWD-independent native app launcher (wires .venv GPU libs)
   install_alias.sh                  # Installs `clearview` aliases, ~/.local/bin symlink & desktop entry
-  setup_fedora_rtx5060.sh           # Automated Fedora + NVIDIA RTX 5060 setup script
+  setup.sh                          # One-command setup: detects OS + GPU (Debian/Fedora, AMD/NVIDIA/CPU)
+  download_models.py                # Pretrained model downloader (Real-ESRGAN anime + photo)
+  setup_fedora_rtx5060.sh           # Old name; runs setup.sh
   export_onnx.py                    # Dynamic-shape single-file ONNX exporter
   run_pipeline.py                   # Single-file CLI runner
   run_queue.py                      # Crash-resilient persistent batch queue
@@ -171,6 +150,6 @@ tests/                              # Smoke tests
 ---
 
 ## 6. Hardware Tuning Tips
-- **NVIDIA RTX 5060 (8 GB GDDR7, Fedora):** Blackwell (`sm_120`) requires PyTorch built with **CUDA 12.8+ (`cu128`)** (`setup_fedora_rtx5060.sh` installs this automatically) and RPM Fusion `ffmpeg` for hardware **9th-Gen NVENC** (`hevc_nvenc` / `av1_nvenc`).
+- **NVIDIA RTX 5060 (8 GB GDDR7, Fedora):** Blackwell (`sm_120`) requires PyTorch built with **CUDA 12.8+ (`cu128`)** (`scripts/setup.sh` installs this automatically) and RPM Fusion `ffmpeg` for hardware **9th-Gen NVENC** (`hevc_nvenc` / `av1_nvenc`).
 - **AMD ROCm Precision:** `bfloat16` is recommended on RDNA3/RDNA4 (RX 7000/9000 & Radeon 780M). On RDNA2 (RX 6000 series), switch `runtime.dtype` to `float16`.
 - **16 GB Shared DDR5 Laptops:** Use `configs/ryzen_780m_laptop.yaml` (`chunk_size: 10`, `tile_size: 256`, `h264_vaapi`).

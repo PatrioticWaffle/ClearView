@@ -6,7 +6,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LAUNCHER="$REPO_ROOT/scripts/clearview-launch.sh"
-chmod +x "$LAUNCHER"
+PYWRAP="$REPO_ROOT/scripts/clearview-python.sh"
+chmod +x "$LAUNCHER" "$PYWRAP"
 
 # 1. Symlink into ~/.local/bin so `clearview` works in scripts and new shells too
 mkdir -p "$HOME/.local/bin"
@@ -21,9 +22,10 @@ $ALIAS_BLOCK_START
 export PATH="\$HOME/.local/bin:\$PATH"
 alias clearview='"$LAUNCHER"'
 alias clearview-test='"$LAUNCHER" --self-test'
-alias clearview-cli='"$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/scripts/run_pipeline.py"'
-alias clearview-queue='"$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/scripts/run_queue.py"'
-alias clearview-export-onnx='"$REPO_ROOT/.venv/bin/python" "$REPO_ROOT/scripts/export_onnx.py"'
+alias clearview-cli='"$PYWRAP" "$REPO_ROOT/scripts/run_pipeline.py"'
+alias clearview-queue='"$PYWRAP" "$REPO_ROOT/scripts/run_queue.py"'
+alias clearview-export-onnx='"$PYWRAP" "$REPO_ROOT/scripts/export_onnx.py"'
+alias clearview-models='"$PYWRAP" "$REPO_ROOT/scripts/download_models.py"'
 $ALIAS_BLOCK_END
 EOF
 
@@ -79,5 +81,5 @@ echo "Available commands from ANY folder:"
 echo "  clearview                    # Launch native desktop app"
 echo "  clearview video.mp4          # Open an image, video, or stream directly"
 echo "  clearview-test               # Run diagnostic self-test"
-echo "  clearview-cli -i in.png -o out.png -c configs/fedora_rtx5060.yaml"
+echo "  clearview-cli -i in.png -o out.png   # uses this machine's config (configs/local.yaml)"
 echo "  clearview-queue add ./folder -o ./outputs"

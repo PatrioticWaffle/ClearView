@@ -8,6 +8,10 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 BIN="$REPO_ROOT/native/build/clearview"
 
+# Per-machine settings written by scripts/setup.sh (GPU overrides, default config).
+# shellcheck source=/dev/null
+[[ -f "$REPO_ROOT/.clearview-env" ]] && source "$REPO_ROOT/.clearview-env"
+
 if [[ ! -x "$BIN" ]]; then
   echo "[ClearView] Native binary not built yet at $BIN"
   echo "Building now..."

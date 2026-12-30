@@ -1,5 +1,7 @@
 #include "ai/restorer_pipeline.hpp"
 
+#include "ai/yolo_seg.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -21,6 +23,8 @@ uint8_t clamp_u8(float v) {
   if (v >= 255.0f) return 255;
   return static_cast<uint8_t>(v + 0.5f);
 }
+
+}  // namespace
 
 RgbFrame resize_rgb_bilinear(const RgbFrame& src, int dst_w, int dst_h) {
   if (src.width == dst_w && src.height == dst_h) return src;
@@ -61,6 +65,9 @@ RgbFrame resize_rgb_bilinear(const RgbFrame& src, int dst_w, int dst_h) {
   }
   return dst;
 }
+
+namespace {
+
 
 MaskFrame resize_mask_nearest(const MaskFrame& src, int dst_w, int dst_h) {
   if (src.width == dst_w && src.height == dst_h) return src;
@@ -399,7 +406,32 @@ std::vector<std::pair<int, int>> tile_coords(int length, int tile_size, int over
 bool RestorerPipeline::load_segmenter(const std::string& path, ExecutionProvider ep, int threads, std::string& err) {
   std::lock_guard<std::mutex> lock(mu_);
   mask_history_.clear();
+  seg_is_yolo_ = false;
+  seg_kind_ = "None";
   bool ok = seg_session_.load(path, ep, threads, err);
+  if (ok && seg_session_.metadata("task") == "segment") {
+    // Pretrained YOLO-seg censor detector (kitsumed / Lada). ONNX Runtime's ROCm provider returned
+    // wrong outputs for these models on an RX 7800 XT, so on AMD they run on the CPU (fast enough:
+    // 30-380 ms per frame). CUDA / TensorRT are kept.
+    const std::string& prov = seg_session_.active_provider();
+    if (prov != "CPU" && prov != "CUDA" && prov != "TensorRT") {
+      ok = seg_session_.load(path, ExecutionProvider::CPU, threads, err);
+    }
+    if (ok) {
+      const auto names = parse_yolo_names(seg_session_.metadata("names"));
+      yolo_keep_classes_ = yolo_censor_class_ids(names);
+      yolo_size_ = parse_yolo_imgsz(seg_session_.metadata("imgsz"));
+      seg_is_yolo_ = true;
+      seg_kind_ = "YOLO (";
+      for (int id : yolo_keep_classes_) {
+        if (seg_kind_.back() != '(') seg_kind_ += ", ";
+        seg_kind_ += names.at(id);
+      }
+      seg_kind_ += ")";
+    }
+  } else if (ok) {
+    seg_kind_ = "ClearView";
+  }
   last_error_ = ok ? "" : err;
   return ok;
 }
@@ -421,6 +453,8 @@ bool RestorerPipeline::load_upscaler(const std::string& path, ExecutionProvider 
 void RestorerPipeline::unload_all() {
   std::lock_guard<std::mutex> lock(mu_);
   seg_session_.unload();
+  seg_is_yolo_ = false;
+  seg_kind_ = "None";
   inp_session_.unload();
   up_session_.unload();
   last_error_.clear();
@@ -453,6 +487,7 @@ ModelStatus RestorerPipeline::status() const {
   st.inp_loaded = inp_session_.is_loaded();
   st.up_loaded = up_session_.is_loaded();
   st.seg_ep = seg_session_.active_provider();
+  st.seg_kind = seg_kind_;
   st.inp_ep = inp_session_.active_provider();
   st.up_ep = up_session_.active_provider();
   st.last_error = last_error_;
@@ -474,13 +509,42 @@ bool RestorerPipeline::detect_scene_cut(const RgbFrame& frame, float threshold) 
   return mad >= static_cast<double>(threshold);
 }
 
+void RestorerPipeline::smooth_mask_temporally(MaskFrame& mask, int window) {
+  const int win = std::max(1, window);
+  if (win <= 1) return;
+  if (!mask_history_.empty() &&
+      (mask_history_.back().width != mask.width || mask_history_.back().height != mask.height)) {
+    mask_history_.clear();
+  }
+  mask_history_.push_back(mask);
+  while (static_cast<int>(mask_history_.size()) > win) mask_history_.pop_front();
+  for (const auto& prev : mask_history_) {
+    for (size_t i = 0; i < mask.data.size(); ++i) {
+      mask.data[i] = std::max(mask.data[i], prev.data[i]);
+    }
+  }
+}
+
 MaskFrame RestorerPipeline::run_segmenter(const RgbFrame& frame, const PipelineConfig& cfg) {
   MaskFrame mask;
   mask.width = frame.width;
   mask.height = frame.height;
   mask.data.assign(static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height), 0);
 
-  if (cfg.enable_segmenter && seg_session_.is_loaded()) {
+  if (cfg.enable_segmenter && seg_session_.is_loaded() && seg_is_yolo_) {
+    const Letterbox lb = letterbox_rgb(frame, yolo_size_);
+    std::vector<TensorF32> outs;
+    std::string err;
+    if (seg_session_.run_multi({lb.tensor}, outs, err) && outs.size() >= 2) {
+      const std::vector<float> prob =
+          decode_yolo_seg(outs[0], outs[1], frame.width, frame.height, lb, yolo_keep_classes_, cfg.detector_conf);
+      for (size_t i = 0; i < mask.data.size(); ++i) mask.data[i] = prob[i] >= 0.5f ? 255 : 0;
+      if (cfg.mask_dilate_px > 0) mask = dilate_mask(mask, cfg.mask_dilate_px);
+      smooth_mask_temporally(mask, cfg.temporal_mask_window);
+    } else {
+      last_error_ = err.empty() ? "Detector returned fewer than 2 outputs" : err;
+    }
+  } else if (cfg.enable_segmenter && seg_session_.is_loaded()) {
     const int max_dim = std::max(frame.width, frame.height);
     const float scale = std::min(1.0f, static_cast<float>(cfg.seg_input_size) / static_cast<float>(max_dim));
     const int nw = std::max(16, (static_cast<int>(frame.width * scale) / 16) * 16);
@@ -501,23 +565,7 @@ MaskFrame RestorerPipeline::run_segmenter(const RgbFrame& frame, const PipelineC
       if (cfg.mask_dilate_px > 0) {
         mask = dilate_mask(mask, cfg.mask_dilate_px);
       }
-
-      const int win = std::max(1, cfg.temporal_mask_window);
-      if (win > 1) {
-        if (!mask_history_.empty() &&
-            (mask_history_.back().width != mask.width || mask_history_.back().height != mask.height)) {
-          mask_history_.clear();
-        }
-        mask_history_.push_back(mask);
-        while (static_cast<int>(mask_history_.size()) > win) mask_history_.pop_front();
-        MaskFrame merged = mask;
-        for (const auto& prev : mask_history_) {
-          for (size_t i = 0; i < merged.data.size(); ++i) {
-            merged.data[i] = std::max(merged.data[i], prev.data[i]);
-          }
-        }
-        mask = std::move(merged);
-      }
+      smooth_mask_temporally(mask, cfg.temporal_mask_window);
     } else {
       last_error_ = err;
     }

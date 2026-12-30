@@ -48,6 +48,11 @@ inline std::string resolve_default_model_path(const std::string& filename) {
 }
 
 // Trim quotes/whitespace/newlines, decode file:// URIs, and expand leading '~/'.
+// Pretrained censor detectors downloaded by scripts/download_models.py (checkpoints/detectors).
+inline std::string resolve_detector_path(const std::string& filename) {
+  return (repo_root_dir() / "checkpoints" / "detectors" / filename).string();
+}
+
 inline std::string normalize_media_uri(const std::string& raw) {
   size_t start = 0;
   size_t end = raw.size();

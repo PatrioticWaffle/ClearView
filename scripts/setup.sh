@@ -440,8 +440,8 @@ if [[ -n "${GROUPS_CHANGED:-}" ]]; then
   warn "You were added to the render/video groups: log out and back in before using the GPU."
 fi
 if [[ -f "$REPO_ROOT/checkpoints/detectors/kitsumed_2d_censor_seg_fp16.onnx" ]]; then
-  say "Censor detection uses the pretrained kitsumed model (anime); pass --detector lada for live-action footage."
-  say "The desktop app still uses ClearView's own detector, which is untrained: mark areas with the brush there."
+  say "Censor detection uses the pretrained kitsumed model (anime). For live-action footage pass --detector lada,"
+  say "or pick Lada under Detector in the desktop app."
 else
   say "The mosaic detector is untrained, so mark areas yourself (--mask, or the brush in the app); README section 4 covers training it."
 fi

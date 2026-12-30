@@ -14,6 +14,21 @@ namespace clearview {
 
 namespace {
 
+struct DetectorChoice {
+  const char* label;
+  std::string path;
+};
+
+// ClearView's own (trainable) detector plus the pretrained detectors from scripts/download_models.py.
+std::vector<DetectorChoice> detector_choices() {
+  return {
+      {"ClearView (own, needs training)", resolve_default_model_path("segmenter.onnx")},
+      {"kitsumed (anime bars + mosaics)", resolve_detector_path("kitsumed_2d_censor_seg_fp16.onnx")},
+      {"Lada (live-action mosaics)", resolve_detector_path("lada_mosaic_detection_model_v4_accurate.onnx")},
+      {"Lada fast (live-action mosaics)", resolve_detector_path("lada_mosaic_detection_model_v4_fast.onnx")},
+  };
+}
+
 void copy_to_buf(const std::string& src, char* dst, size_t cap) {
   if (cap == 0) return;
   std::snprintf(dst, cap, "%s", src.c_str());
@@ -83,7 +98,10 @@ void upload_mask_overlay_texture(GLuint& tex, int& cur_w, int& cur_h, const Mask
 
 AppUI::AppUI(StreamEngine& engine) : engine_(engine) {
   cfg_ = engine_.config();
-  copy_to_buf(resolve_default_model_path("segmenter.onnx"), seg_path_buf_.data(), seg_path_buf_.size());
+  // Default to the pretrained anime detector when it has been downloaded: ClearView's own is untrained.
+  const auto detectors = detector_choices();
+  detector_idx_ = std::filesystem::exists(detectors[1].path) ? 1 : 0;
+  copy_to_buf(detectors[detector_idx_].path, seg_path_buf_.data(), seg_path_buf_.size());
   copy_to_buf(resolve_default_model_path("inpainter.onnx"), inp_path_buf_.data(), inp_path_buf_.size());
   copy_to_buf(resolve_default_model_path("upscaler_4x.onnx"), up_path_buf_.data(), up_path_buf_.size());
   copy_to_buf(cfg_.export_path, export_path_buf_.data(), export_path_buf_.size());
@@ -394,6 +412,27 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
       engine_.update_config(cfg_);
     }
 
+    {
+      const auto detectors = detector_choices();
+      const char* labels[4];
+      for (size_t i = 0; i < detectors.size() && i < 4; ++i) labels[i] = detectors[i].label;
+      if (ImGui::Combo("Detector", &detector_idx_, labels, static_cast<int>(detectors.size()))) {
+        const std::string& path = detectors[detector_idx_].path;
+        copy_to_buf(path, seg_path_buf_.data(), seg_path_buf_.size());
+        std::string err;
+        if (!std::filesystem::exists(path)) {
+          ui_notice_ = "Not downloaded: " + path + " (run scripts/setup.sh or scripts/download_models.py)";
+          ui_notice_is_error_ = true;
+        } else if (engine_.pipeline().load_segmenter(path, cfg_.provider, cfg_.cpu_threads, err)) {
+          ui_notice_ = std::string("Detector: ") + detectors[detector_idx_].label;
+          ui_notice_is_error_ = false;
+        } else {
+          ui_notice_ = err;
+          ui_notice_is_error_ = true;
+        }
+        engine_.reprocess_current_frame();
+      }
+    }
     ImGui::InputText("Seg .onnx", seg_path_buf_.data(), seg_path_buf_.size());
     ImGui::InputText("Inp .onnx", inp_path_buf_.data(), inp_path_buf_.size());
     ImGui::InputText("Up  .onnx", up_path_buf_.data(), up_path_buf_.size());
@@ -438,6 +477,7 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
       engine_.reprocess_current_frame();
     }
 
+    if (ms.seg_loaded) ImGui::TextWrapped("Detector model: %s", ms.seg_kind.c_str());
     ImGui::Text("Seg: %s | Inp: %s | Up: %s",
                 ms.seg_loaded ? ms.seg_ep.c_str() : "off",
                 ms.inp_loaded ? ms.inp_ep.c_str() : "off",
@@ -466,6 +506,8 @@ void AppUI::render_sidebar(const EngineTelemetry& tele) {
   if (ImGui::CollapsingHeader("AI Pipeline Controls")) {
     changed |= ImGui::Checkbox("Enable Segmenter", &cfg_.enable_segmenter);
     changed |= ImGui::SliderFloat("Mask Thresh", &cfg_.mask_threshold, 0.1f, 0.9f, "%.2f");
+    changed |= ImGui::SliderFloat("Detector Conf", &cfg_.detector_conf, 0.05f, 0.95f, "%.2f");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pretrained detectors: lower finds more, higher avoids false alarms");
     changed |= ImGui::SliderInt("Mask Dilate", &cfg_.mask_dilate_px, 0, 24);
     changed |= ImGui::SliderInt("Temp Window", &cfg_.temporal_mask_window, 1, 7);
 

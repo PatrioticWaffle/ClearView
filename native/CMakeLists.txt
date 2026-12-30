@@ -82,6 +82,7 @@ add_executable(clearview
   src/media/image_writer.cpp
   src/ai/ort_engine.cpp
   src/ai/restorer_pipeline.cpp
+  src/ai/yolo_seg.cpp
   src/engine/stream_engine.cpp
   src/ui/app_ui.cpp
 )

@@ -17,6 +17,47 @@
 
 namespace {
 
+// clearview --detect <image> [detector.onnx] [mask_out.png]: run only the censor detector on one image and
+// save its mask. Used to check the C++ YOLO decoding against the Python pipeline.
+int run_detect(const char* image, const char* onnx, const char* mask_out) {
+  const std::string model = onnx ? onnx : clearview::resolve_detector_path("kitsumed_2d_censor_seg_fp16.onnx");
+  std::string err;
+  clearview::VideoReader reader;
+  clearview::RgbFrame frame;
+  bool eof = false;
+  if (!reader.open(image, false, err) || !reader.read_frame(frame, eof) || frame.empty()) {
+    std::fprintf(stderr, "Cannot read %s: %s\n", image, err.c_str());
+    return 1;
+  }
+  clearview::RestorerPipeline pipe;
+  clearview::PipelineConfig cfg;
+  if (!pipe.load_segmenter(model, cfg.provider, cfg.cpu_threads, err)) {
+    std::fprintf(stderr, "Cannot load %s: %s\n", model.c_str(), err.c_str());
+    return 1;
+  }
+  cfg.mask_dilate_px = 0;
+  cfg.temporal_mask_window = 1;
+  cfg.enable_inpainter = false;
+  cfg.enable_upscaler = false;
+  cfg.color_fix = clearview::ColorFixMode::None;
+  const clearview::ProcessedFrame out = pipe.process_frame(frame, cfg);
+  const clearview::ModelStatus st = pipe.status();
+  if (!st.last_error.empty()) {
+    std::fprintf(stderr, "Detector error: %s\n", st.last_error.c_str());
+    return 1;
+  }
+  size_t on = 0;
+  for (uint8_t v : out.mask.data) on += v > 127;
+  std::printf("%s [%s on %s]: %dx%d, mask %.2f%% of frame, %.0f ms\n", model.c_str(), st.seg_kind.c_str(),
+              st.seg_ep.c_str(), frame.width, frame.height, 100.0 * on / std::max<size_t>(1, out.mask.data.size()),
+              out.timings.segment_ms);
+  if (mask_out && !clearview::save_mask_image(out.mask, mask_out, err)) {
+    std::fprintf(stderr, "Cannot save %s: %s\n", mask_out, err.c_str());
+    return 1;
+  }
+  return 0;
+}
+
 int run_headless_self_test() {
   std::printf("=== ClearView Native Self-Test ===\n");
   std::printf("Repo root:          %s\n", clearview::repo_root_dir().string().c_str());
@@ -62,6 +103,20 @@ int run_headless_self_test() {
     } else {
       std::printf("Load upscaler_4x:   SKIP (%s not found)\n", up_p.c_str());
     }
+  }
+
+  // Pretrained censor detector, if downloaded: must load as a YOLO model and not end up on ROCm/MIGraphX.
+  const std::string det_p = clearview::resolve_detector_path("kitsumed_2d_censor_seg_fp16.onnx");
+  if (clearview::OrtModelSession::compiled_with_onnxruntime() && std::filesystem::exists(det_p)) {
+    clearview::RestorerPipeline det_pipe;
+    std::string err;
+    const bool ok = det_pipe.load_segmenter(det_p, cfg.provider, cfg.cpu_threads, err);
+    const clearview::ModelStatus ds = det_pipe.status();
+    std::printf("Load detector:      %s (%s, %s)\n", ok ? "OK" : "FAIL", ok ? ds.seg_kind.c_str() : err.c_str(),
+                ds.seg_ep.c_str());
+    if (!ok || ds.seg_kind.rfind("YOLO", 0) != 0) return 1;
+  } else {
+    std::printf("Load detector:      SKIP (%s not found)\n", det_p.c_str());
   }
 
   // Test a non-square 16:9 frame (160x96) + synthetic manual brush mask to verify dynamic HxW ONNX shapes,
@@ -142,6 +197,13 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[i], "--self-test") == 0) {
       return run_headless_self_test();
     }
+    if (std::strcmp(argv[i], "--detect") == 0) {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "--detect needs an image: --detect <image> [detector.onnx] [mask_out.png]\n");
+        return 2;
+      }
+      return run_detect(argv[i + 1], i + 2 < argc ? argv[i + 2] : nullptr, i + 3 < argc ? argv[i + 3] : nullptr);
+    }
     if (std::strcmp(argv[i], "--probe") == 0) {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "--probe needs a file, stream, or page link\n");
@@ -150,7 +212,7 @@ int main(int argc, char** argv) {
       return run_probe(argv[i + 1]);
     }
     if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-      std::printf("Usage: clearview [image_or_video_or_stream_url_or_page_link] [--self-test] [--probe <input>]\n");
+      std::printf("Usage: clearview [image_or_video_or_stream_url_or_page_link] [--self-test] [--probe <input>] [--detect <image> [onnx] [mask.png]]\n");
       return 0;
     }
     if (argv[i][0] != '\0' && initial_source.empty()) {

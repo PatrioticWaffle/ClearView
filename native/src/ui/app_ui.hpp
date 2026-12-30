@@ -65,6 +65,7 @@ class AppUI {
   StageTimingsMs last_timings_;
   std::string ui_notice_;
   bool ui_notice_is_error_ = false;
+  int detector_idx_ = 0;  // index into the detector list in app_ui.cpp
 };
 
 }  // namespace clearview

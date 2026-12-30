@@ -43,6 +43,7 @@ struct PipelineConfig {
   float mask_threshold = 0.45f;
   int mask_dilate_px = 6;
   int temporal_mask_window = 3;
+  float detector_conf = 0.35f;  // pretrained YOLO detectors: minimum box confidence
   float scene_cut_threshold = 28.0f;
 
   // Stage 2: ROI Inpainting

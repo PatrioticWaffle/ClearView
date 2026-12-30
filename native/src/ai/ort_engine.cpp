@@ -262,12 +262,38 @@ bool OrtModelSession::load(const std::string& raw_onnx_path,
 #endif
 }
 
+std::string OrtModelSession::metadata(const std::string& key) const {
+#if HAVE_ONNXRUNTIME
+  if (!impl_->loaded || !impl_->session) return {};
+  try {
+    Ort::AllocatorWithDefaultOptions alloc;
+    Ort::ModelMetadata meta = impl_->session->GetModelMetadata();
+    auto value = meta.LookupCustomMetadataMapAllocated(key.c_str(), alloc);
+    return value ? std::string(value.get()) : std::string();
+  } catch (const std::exception&) {
+    return {};
+  }
+#else
+  (void)key;
+  return {};
+#endif
+}
+
 bool OrtModelSession::run(const std::vector<TensorF32>& inputs,
                           TensorF32& output,
                           std::string& out_error) {
+  std::vector<TensorF32> outputs;
+  if (!run_multi(inputs, outputs, out_error)) return false;
+  output = std::move(outputs.front());
+  return true;
+}
+
+bool OrtModelSession::run_multi(const std::vector<TensorF32>& inputs,
+                                std::vector<TensorF32>& outputs,
+                                std::string& out_error) {
 #if !HAVE_ONNXRUNTIME
   (void)inputs;
-  (void)output;
+  (void)outputs;
   out_error = "ONNX Runtime not linked.";
   return false;
 #else
@@ -323,20 +349,25 @@ bool OrtModelSession::run(const std::vector<TensorF32>& inputs,
         out_name_ptrs.data(),
         out_name_ptrs.size());
 
-    auto& out_val = ort_outputs[0];
-    auto out_info = out_val.GetTensorTypeAndShapeInfo();
-    output.shape = out_info.GetShape();
-    const size_t total = out_info.GetElementCount();
-    output.data.resize(total);
+    outputs.clear();
+    outputs.resize(ort_outputs.size());
+    for (size_t o = 0; o < ort_outputs.size(); ++o) {
+      auto& out_val = ort_outputs[o];
+      TensorF32& output = outputs[o];
+      auto out_info = out_val.GetTensorTypeAndShapeInfo();
+      output.shape = out_info.GetShape();
+      const size_t total = out_info.GetElementCount();
+      output.data.resize(total);
 
-    if (out_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-      const auto* raw = out_val.GetTensorData<uint16_t>();
-      for (size_t k = 0; k < total; ++k) {
-        output.data[k] = fp16_to_float32(raw[k]);
+      if (out_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        const auto* raw = out_val.GetTensorData<uint16_t>();
+        for (size_t k = 0; k < total; ++k) {
+          output.data[k] = fp16_to_float32(raw[k]);
+        }
+      } else {
+        const auto* raw = out_val.GetTensorData<float>();
+        std::memcpy(output.data.data(), raw, total * sizeof(float));
       }
-    } else {
-      const auto* raw = out_val.GetTensorData<float>();
-      std::memcpy(output.data.data(), raw, total * sizeof(float));
     }
     return true;
   } catch (const std::exception& e) {

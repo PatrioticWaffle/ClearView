@@ -17,14 +17,20 @@ sudo apt install -y \
 
 ---
 
-## 2. Enable ONNX Runtime (Optional for Testing, Required for AI Inference)
+## 2. Enable ONNX Runtime (1-Command Setup)
 
-You can compile and launch the native player immediately **without** ONNX Runtime (it runs in passthrough/preview mode so you can verify RTSP/HLS/local playback and VAAPI export).
+Run the included setup script from the repository root to automatically stage ONNX Runtime shared libraries + matching C++ headers into `native/third_party/onnxruntime/` and rebuild `clearview` with `HAVE_ONNXRUNTIME=1`:
 
-To enable AI inference on your **Radeon 780M**:
-1. Download or install the Linux x64 **ONNX Runtime C++ SDK** (standard CPU or ROCm/MIGraphX build) and extract it to `native/third_party/onnxruntime/` (so `include/onnxruntime_cxx_api.h` and `lib/libonnxruntime.so` exist).
-   - Or point directly to your Python virtualenv's `onnxruntime` CAPI libraries if you installed `onnxruntime-rocm` / `onnxruntime-migraphx` via pip (pair with the matching `onnxruntime_cxx_api.h` headers).
-2. Pass `-DONNXRUNTIME_ROOT=/path/to/onnxruntime` to CMake.
+```bash
+# Recommended on AMD Radeon 780M (installs/links onnxruntime-rocm via .venv, with automatic CPU fallback):
+bash native/scripts/setup_onnxruntime.sh --rocm
+
+# Or CPU-only ONNX Runtime:
+bash native/scripts/setup_onnxruntime.sh --cpu
+
+# Or reuse an existing venv that already has onnxruntime / onnxruntime-ep-migraphx installed:
+bash native/scripts/setup_onnxruntime.sh --from-venv /path/to/.venv
+```
 
 ---
 

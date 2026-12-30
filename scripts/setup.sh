@@ -430,4 +430,8 @@ say "  clearview-cli -i in.mp4 -o out.mp4"
 if [[ -n "${GROUPS_CHANGED:-}" ]]; then
   warn "You were added to the render/video groups: log out and back in before using the GPU."
 fi
-say "The mosaic detector and inpainter are still untrained; see README section 4 to train them."
+if [[ -f "$REPO_ROOT/checkpoints/big-lama.safetensors" ]]; then
+  say "The inpainter is big-LaMa. The mosaic detector is still untrained, so mark areas yourself (--mask, or the brush in the app); README section 4 covers training it."
+else
+  say "The mosaic detector and inpainter are still untrained; see README section 4 to train them."
+fi

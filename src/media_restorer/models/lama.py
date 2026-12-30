@@ -11,6 +11,10 @@ input unchanged outside the mask. H and W must be multiples of 8.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import sys
+import warnings
 from pathlib import Path
 
 import torch
@@ -101,16 +105,27 @@ def export_lama_onnx(weights: str | Path, out_path: str | Path, opset: int = 18)
     torch.fft.irfftn = onnx_safe_irfftn
     try:
         with torch.inference_mode():
-            torch.onnx.export(
-                model,
-                (rgb, mask),
-                str(out_path),
-                input_names=["rgb", "mask"],
-                output_names=["restored"],
-                dynamic_shapes=({2: h, 3: w}, {2: h, 3: w}),
-                opset_version=opset,
-                dynamo=True,
-                external_data=False,
-            )
+            # torch.onnx.export first tries a non-strict trace, which fails on LaMa's FFT shapes and
+            # prints the whole graph before it falls back to strict mode, which works. Keep that
+            # output to show only if the export really fails.
+            log = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    torch.onnx.export(
+                        model,
+                        (rgb, mask),
+                        str(out_path),
+                        input_names=["rgb", "mask"],
+                        output_names=["restored"],
+                        dynamic_shapes=({2: h, 3: w}, {2: h, 3: w}),
+                        opset_version=opset,
+                        dynamo=True,
+                        external_data=False,
+                        verbose=False,
+                    )
+            except Exception:
+                sys.stderr.write(log.getvalue())
+                raise
     finally:
         torch.fft.irfftn = original

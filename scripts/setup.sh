@@ -293,9 +293,10 @@ export CLEARVIEW_CONFIG=\"$REPO_ROOT/configs/local.yaml\""
 export HSA_OVERRIDE_GFX_VERSION=$HSA_OVERRIDE"
 [[ -n "$ROCR_DEVICES" ]] && ENV_CONTENT+="
 export ROCR_VISIBLE_DEVICES=$ROCR_DEVICES"
-# On Radeon iGPUs (e.g. 780M) MIOpen's kernel benchmarking reads back invalid timings and can abort
-# the process mid-convolution; FAST find mode picks kernels without benchmarking.
-if [[ "$GPU" == "amd" ]] && { [[ -n "$HSA_OVERRIDE" ]] || (( AMD_VRAM_MB < 8192 )); }; then
+# FAST find mode picks MIOpen kernels without benchmarking them. On Radeon iGPUs (e.g. 780M) the
+# benchmarking reads back invalid timings and can abort the process mid-convolution; on discrete cards
+# it costs 40-70 s per new tile shape for no steady-state gain (measured on an RX 7800 XT).
+if [[ "$GPU" == "amd" ]]; then
   ENV_CONTENT+="
 export MIOPEN_FIND_MODE=FAST"
 fi
@@ -313,14 +314,18 @@ write_local_config() {
     say "Would write configs/local.yaml from $PRESET (upscaler -> Real-ESRGAN anime, inpainter -> big-LaMa, if downloaded${codec_override:+, codec $codec_override})"
     return
   fi
-  "$PY" - "$REPO_ROOT" "$PRESET" "$codec_override" "$GPU_DESC" <<'PYEOF'
+  "$PY" - "$REPO_ROOT" "$PRESET" "$codec_override" "$GPU_DESC" "$GPU" <<'PYEOF'
 import sys
 from pathlib import Path
 
 import yaml
 
-root, preset, codec, gpu_desc = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+root, preset, codec, gpu_desc, gpu = Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:6]
 cfg = yaml.safe_load((root / preset).read_text(encoding="utf-8")) or {}
+if gpu == "amd":
+    # bfloat16 convolutions take a slow path in MIOpen on RDNA3: Real-ESRGAN ran 4x slower than float16
+    # on an RX 7800 XT.
+    cfg.setdefault("runtime", {})["dtype"] = "float16"
 anime = root / "checkpoints" / "RealESRGAN_x4plus_anime_6B.pth"
 if anime.is_file():
     cfg.setdefault("upscaler", {})["spandrel_weights"] = str(anime)

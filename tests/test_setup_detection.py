@@ -116,7 +116,7 @@ class TestSetupDetection(unittest.TestCase):
         self.assertIn("configs/default.yaml", out)
         self.assertIn("export ROCR_VISIBLE_DEVICES=1", out)   # hide the iGPU
         self.assertNotIn("HSA_OVERRIDE_GFX_VERSION", out)     # RX 7800 XT is natively supported
-        self.assertNotIn("MIOPEN_FIND_MODE", out)              # keep full kernel tuning on a dGPU
+        self.assertIn("export MIOPEN_FIND_MODE=FAST", out)     # tuning costs 40-70 s per tile shape
 
     def test_rtx_5060_fedora(self) -> None:
         rc, out = self._run(

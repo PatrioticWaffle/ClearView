@@ -13,10 +13,11 @@ from media_restorer.models.segmenter import FrequencyAwareSegmenter
 from media_restorer.models.upscaler import load_upscaler_model
 from media_restorer.utils.device import autocast_context, clear_vram
 from media_restorer.utils.image_ops import (
+    compute_tile_coords,
     extract_roi_components,
     feather_composite_roi,
+    make_tile_weight,
     postprocess_mask,
-    run_tiled_rgb,
 )
 
 
@@ -219,16 +220,31 @@ class UpscalerStage:
         if not self.cfg.enabled or self.model is None:
             return frame_rgb
 
-        def _upscale_tile(tile_rgb: np.ndarray) -> np.ndarray:
-            t = _rgb_to_tensor(tile_rgb, self.device)
-            with torch.inference_mode(), autocast_context(self.device, self.dtype):
-                out = self.model(t)
-            return _tensor_to_rgb(out)
+        # Tiles are cut, upscaled and blended on the model's device, and only the finished 8-bit frame
+        # comes back. Copying every float32 tile to the CPU and blending 4K frames in NumPy used to cost
+        # about as much as the model itself.
+        s = self.scale
+        overlap = self.cfg.tile_overlap
+        h, w = frame_rgb.shape[:2]
+        with torch.inference_mode():
+            src = torch.from_numpy(np.ascontiguousarray(frame_rgb)).to(self.device, non_blocking=True)
+            src = src.permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
+            acc = torch.zeros((1, 3, h * s, w * s), dtype=torch.float32, device=self.device)
+            w_acc = torch.zeros((1, 1, h * s, w * s), dtype=torch.float32, device=self.device)
+            weights: dict[tuple[int, int], torch.Tensor] = {}
 
-        return run_tiled_rgb(
-            frame_rgb,
-            fn=_upscale_tile,
-            scale=self.scale,
-            tile_size=self.cfg.tile_size,
-            overlap=self.cfg.tile_overlap,
-        )
+            for y1, y2 in compute_tile_coords(h, self.cfg.tile_size, overlap):
+                for x1, x2 in compute_tile_coords(w, self.cfg.tile_size, overlap):
+                    with autocast_context(self.device, self.dtype):
+                        out = self.model(src[:, :, y1:y2, x1:x2])
+                    out = out.float().clamp_(0.0, 1.0)
+                    th, tw = out.shape[-2:]
+                    weight = weights.get((th, tw))
+                    if weight is None:
+                        weight = torch.from_numpy(make_tile_weight(th, tw, overlap * s)).to(self.device)
+                        weight = weights[(th, tw)] = weight[None, None]
+                    acc[:, :, y1 * s:y2 * s, x1 * s:x2 * s] += out * weight
+                    w_acc[:, :, y1 * s:y2 * s, x1 * s:x2 * s] += weight
+
+            img = acc.div_(w_acc.clamp_min_(1e-6)).mul_(255.0).add_(0.5).clamp_(0.0, 255.0)
+            return img.to(torch.uint8).squeeze(0).permute(1, 2, 0).cpu().numpy()

@@ -153,5 +153,5 @@ tests/                              # Smoke tests
 
 ## 6. Hardware Tuning Tips
 - **NVIDIA RTX 5060 (8 GB GDDR7, Fedora):** Blackwell (`sm_120`) requires PyTorch built with **CUDA 12.8+ (`cu128`)** (`scripts/setup.sh` installs this automatically) and RPM Fusion `ffmpeg` for hardware **9th-Gen NVENC** (`hevc_nvenc` / `av1_nvenc`).
-- **AMD ROCm Precision:** `bfloat16` is recommended on RDNA3/RDNA4 (RX 7000/9000 & Radeon 780M). On RDNA2 (RX 6000 series), switch `runtime.dtype` to `float16`.
+- **AMD ROCm Precision:** use `float16` (setup writes it into `configs/local.yaml` on AMD GPUs). MIOpen runs `bfloat16` convolutions on a slow path: Real-ESRGAN was 4x slower in `bfloat16` than in `float16` on an RX 7800 XT, with float16 output within 60 dB PSNR of float32. Setup also sets `MIOPEN_FIND_MODE=FAST` on every AMD GPU; without it MIOpen spends 40-70 s benchmarking each new tile shape.
 - **16 GB Shared DDR5 Laptops:** Use `configs/ryzen_780m_laptop.yaml` (`chunk_size: 10`, `tile_size: 256`, `h264_vaapi`).

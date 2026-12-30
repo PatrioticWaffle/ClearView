@@ -102,7 +102,9 @@ def process_image_files(
     # Post-processing (Wavelet/Reinhard Color Fix + Optional Organic Film Grain) & Save
     out_paths: list[Path] = []
     for i, p in enumerate(input_paths):
-        final_rgb = postprocess_frame(frames[i], color_refs[i], cfg.postprocess, frame_seed=cfg.runtime.seed + i)
+        final_rgb = postprocess_frame(
+            frames[i], color_refs[i], cfg.postprocess, frame_seed=cfg.runtime.seed + i, device=device
+        )
         out_path = output_dir / f"{p.stem}_restored.png"
         cv2.imwrite(str(out_path), cv2.cvtColor(final_rgb, cv2.COLOR_RGB2BGR))
         out_paths.append(out_path)

@@ -162,7 +162,9 @@ def _process_chunk_stages(
     for i, (orig_f, ref_f, rest_f) in enumerate(zip(orig_chunk, color_refs, work)):
         # Optical flow still runs on the untouched input; only color matching uses the inpainted reference.
         locked = locker.apply(orig_f, rest_f)
-        polished = postprocess_frame(locked, ref_f, cfg.postprocess, frame_seed=cfg.runtime.seed + seed_offset + i)
+        polished = postprocess_frame(
+            locked, ref_f, cfg.postprocess, frame_seed=cfg.runtime.seed + seed_offset + i, device=device
+        )
         final_frames.append(polished)
 
     return final_frames

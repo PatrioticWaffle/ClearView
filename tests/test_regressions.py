@@ -189,5 +189,55 @@ class TestInterpolationFrameCount(unittest.TestCase):
         return int(json.loads(proc.stdout)["streams"][0]["nb_read_frames"])
 
 
+@unittest.skipUnless(HAS_PIPELINE_DEPS, "needs cv2, torch and yaml")
+class TestUpscaleSpeedPaths(unittest.TestCase):
+    """The faster upscale and color-fix paths must give the same pictures as the old ones."""
+
+    def test_device_tiling_matches_numpy_tiling(self) -> None:
+        import numpy as np
+        import torch
+
+        from media_restorer.config import UpscalerConfig
+        from media_restorer.pipeline.stages import UpscalerStage
+        from media_restorer.utils.image_ops import run_tiled_rgb
+
+        torch.manual_seed(0)
+        cfg = UpscalerConfig(scale=2, num_channels=8, num_blocks=1, tile_size=48, tile_overlap=8)
+        stage = UpscalerStage(cfg, torch.device("cpu"), torch.float32).load()
+        frame = np.random.default_rng(0).integers(0, 256, (70, 101, 3), dtype=np.uint8)
+
+        def old_tile(tile: np.ndarray) -> np.ndarray:
+            t = torch.from_numpy(tile).permute(2, 0, 1)[None].float() / 255.0
+            with torch.inference_mode():
+                out = stage.model(t)
+            return (out[0].clamp(0, 1).permute(1, 2, 0).numpy() * 255.0 + 0.5).astype(np.uint8)
+
+        old = run_tiled_rgb(frame, old_tile, scale=2, tile_size=48, overlap=8).astype(int)
+        new = stage.upscale_frame(frame).astype(int)
+        self.assertEqual(new.shape, (140, 202, 3))
+        self.assertLessEqual(np.abs(old - new).max(), 1)  # old path rounded each tile before blending
+
+    def test_wavelet_single_pass_matches_two_pass(self) -> None:
+        import cv2
+        import numpy as np
+
+        from media_restorer.pipeline.postprocessing import wavelet_color_fix
+
+        rng = np.random.default_rng(1)
+        tgt = rng.integers(0, 256, (96, 128, 3), dtype=np.uint8)
+        src = rng.integers(0, 256, (24, 32, 3), dtype=np.uint8)
+
+        def low(img):
+            for i in range(5):
+                r = 2**i
+                img = cv2.GaussianBlur(img, (2 * r + 1, 2 * r + 1), sigmaX=float(r))
+            return img
+
+        s = cv2.resize(src, (128, 96), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        t = tgt.astype(np.float32)
+        two_pass = np.clip(t - low(t) + low(s), 0, 255).astype(np.uint8).astype(int)
+        self.assertLessEqual(np.abs(wavelet_color_fix(tgt, src).astype(int) - two_pass).max(), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

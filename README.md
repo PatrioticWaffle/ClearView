@@ -40,6 +40,7 @@ Options: `--gpu amd|nvidia|cpu` (override detection), `--no-system` (no sudo), `
 
 * **Fedora + NVIDIA:** install the driver first (`sudo dnf install -y akmod-nvidia xorg-x11-drv-nvidia-cuda`, then reboot). The installer stops with this hint if the driver is missing.
 * **AMD:** uses Debian's inbox `amdgpu` driver; don't install Ubuntu's `amdgpu-dkms`. If you get added to the `render`/`video` groups, log out and back in before using the GPU.
+* **Censor detector:** setup downloads three pretrained YOLO segmentation detectors into `checkpoints/detectors` and selects `kitsumed` (`segmenter.backend: kitsumed`). It marks censor bars and pixelation in 2D/anime. For live-action footage pass `--detector lada` (Lada v4, more accurate) or `--detector lada-fast`; these ignore mosaics over faces. `--detector clearview` uses ClearView's own trainable detector (section 4). The detectors run on the CPU (about 0.1–0.4 s per frame) because ONNX Runtime's ROCm provider gave wrong masks on an RX 7800 XT; on NVIDIA they use CUDA. Both upstream models are AGPL-3.0: they're downloaded, not shipped with ClearView. Lada publishes Ultralytics `.pt` files, which the downloader converts to ONNX using a temporary `ultralytics` install. The desktop app doesn't use these detectors yet.
 * **Inpainter:** big-LaMa (`inpainter.backend: lama`) fills masked regions using only the pixels around them; it was trained on photos, so on anime it gives smooth, plausible fills rather than drawn detail. It doesn't use the mosaic's colors as a hint the way the custom FFC inpainter (`backend: ffc`, needs training) does. Switch per run with `--inpaint-backend ffc|lama`. On CPU it takes about 4 s per 512×512 masked region.
 * **Video page links:** paste a video site's page link into the app (or pass it to `clearview-cli -i`) and yt-dlp finds the actual video. The app streams it; the CLI downloads it (with audio) to `~/.cache/clearview/downloads` first. For sites that need you to be logged in, set `CLEARVIEW_COOKIES_FROM_BROWSER=firefox` (or `chrome`, …) so yt-dlp uses that browser's cookies for the site. `clearview --probe <link>` checks a link without opening the app.
 * **Re-running** is safe and refreshes `configs/local.yaml`; put lasting changes in the preset it was generated from.
@@ -97,6 +98,8 @@ You can also pass any off-the-shelf `spandrel`-compatible upscaler checkpoint (`
 ---
 
 ## 4. Training Your Custom Models
+
+The pretrained detectors above cover censor detection without training. Train Model A only if they miss the kind of censoring in your footage, then run with `--detector clearview`.
 
 Train models independently in order (use `configs/fedora_rtx5060.yaml` on 8 GB RTX 5060, or `configs/default.yaml` on 16 GB GPUs):
 

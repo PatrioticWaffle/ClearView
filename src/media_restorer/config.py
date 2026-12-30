@@ -36,6 +36,11 @@ class PostprocessConfig:
 @dataclass
 class SegmenterConfig:
     enabled: bool = True
+    # "clearview" = the trainable FrequencyAwareSegmenter below; "kitsumed" (2D/anime bars + mosaics),
+    # "lada" or "lada-fast" (live-action mosaics) = pretrained YOLO-seg ONNX detectors in checkpoints/detectors.
+    backend: str = "clearview"
+    detector_onnx: str | None = None  # override the backend's default ONNX path
+    detector_conf: float = 0.35
     weights: str | None = None
     base_channels: int = 32
     input_size: int = 512

@@ -31,6 +31,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mask", type=Path, default=None, help="Optional manual binary mask for a single image")
     parser.add_argument("--save-masks", action="store_true", help="Save predicted occlusion masks for inspection")
     parser.add_argument("--no-segment", action="store_true", help="Disable automatic occlusion detection")
+    parser.add_argument(
+        "--detector",
+        choices=["clearview", "kitsumed", "lada", "lada-fast"],
+        default=None,
+        help="Censor detector: kitsumed (anime bars + mosaics), lada / lada-fast (live-action mosaics), "
+        "clearview (the trainable built-in model)",
+    )
     parser.add_argument("--no-inpaint", action="store_true", help="Disable inpainting")
     parser.add_argument("--no-upscale", action="store_true", help="Disable upscaling")
     parser.add_argument("--spandrel-weights", type=Path, default=None, help="Spandrel model (ESRGAN/SwinIR/HAT/DAT/SPAN)")
@@ -53,6 +60,8 @@ def main(argv: list[str] | None = None) -> None:
     cfg = load_config(args.config)
     if args.no_segment:
         cfg.segmenter.enabled = False
+    if args.detector is not None:
+        cfg.segmenter.backend = args.detector
     if args.no_inpaint:
         cfg.inpainter.enabled = False
     if args.no_upscale:

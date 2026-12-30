@@ -329,6 +329,10 @@ if gpu == "amd":
 anime = root / "checkpoints" / "RealESRGAN_x4plus_anime_6B.pth"
 if anime.is_file():
     cfg.setdefault("upscaler", {})["spandrel_weights"] = str(anime)
+# Pretrained censor detector: kitsumed's covers 2D/anime bars and mosaics, which is ClearView's main
+# use; --detector lada / lada-fast switches to the live-action mosaic detectors per run.
+if (root / "checkpoints" / "detectors" / "kitsumed_2d_censor_seg_fp16.onnx").is_file():
+    cfg.setdefault("segmenter", {})["backend"] = "kitsumed"
 lama = root / "checkpoints" / "big-lama.safetensors"
 if lama.is_file():
     inp = cfg.setdefault("inpainter", {})
@@ -435,8 +439,12 @@ say "  clearview-cli -i in.mp4 -o out.mp4"
 if [[ -n "${GROUPS_CHANGED:-}" ]]; then
   warn "You were added to the render/video groups: log out and back in before using the GPU."
 fi
-if [[ -f "$REPO_ROOT/checkpoints/big-lama.safetensors" ]]; then
-  say "The inpainter is big-LaMa. The mosaic detector is still untrained, so mark areas yourself (--mask, or the brush in the app); README section 4 covers training it."
+if [[ -f "$REPO_ROOT/checkpoints/detectors/kitsumed_2d_censor_seg_fp16.onnx" ]]; then
+  say "Censor detection uses the pretrained kitsumed model (anime); pass --detector lada for live-action footage."
+  say "The desktop app still uses ClearView's own detector, which is untrained: mark areas with the brush there."
 else
-  say "The mosaic detector and inpainter are still untrained; see README section 4 to train them."
+  say "The mosaic detector is untrained, so mark areas yourself (--mask, or the brush in the app); README section 4 covers training it."
+fi
+if [[ ! -f "$REPO_ROOT/checkpoints/big-lama.safetensors" ]]; then
+  say "The inpainter is untrained too; see README section 4."
 fi

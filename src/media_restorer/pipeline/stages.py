@@ -11,6 +11,7 @@ from media_restorer.models.inpainter import FFCInpainter
 from media_restorer.models.lama import LAMA_SIZE_MULTIPLE, load_lama
 from media_restorer.models.segmenter import FrequencyAwareSegmenter
 from media_restorer.models.upscaler import load_upscaler_model
+from media_restorer.models.yolo_detector import YoloSegDetector
 from media_restorer.utils.device import autocast_context, clear_vram
 from media_restorer.utils.image_ops import (
     compute_tile_coords,
@@ -39,9 +40,18 @@ class SegmenterStage:
         self.device = device
         self.dtype = dtype
         self.model: FrequencyAwareSegmenter | None = None
+        self.detector: YoloSegDetector | None = None
 
     def load(self) -> "SegmenterStage":
         if not self.cfg.enabled:
+            return self
+        if self.cfg.backend != "clearview":
+            self.detector = YoloSegDetector(
+                self.cfg.backend,
+                onnx_path=self.cfg.detector_onnx,
+                conf=self.cfg.detector_conf,
+                use_gpu=self.device.type == "cuda",
+            )
             return self
         model = FrequencyAwareSegmenter(base_channels=self.cfg.base_channels)
         if self.cfg.weights:
@@ -52,6 +62,7 @@ class SegmenterStage:
 
     def unload(self) -> None:
         self.model = None
+        self.detector = None
         clear_vram()
 
     def __enter__(self) -> "SegmenterStage":
@@ -63,6 +74,11 @@ class SegmenterStage:
     def predict_mask(self, frame_rgb: np.ndarray) -> np.ndarray:
         """Return uint8 binary mask {0, 255} matching frame_rgb HxW."""
         h, w = frame_rgb.shape[:2]
+        if self.cfg.enabled and self.detector is not None:
+            probs, _ = self.detector.detect(frame_rgb)
+            return postprocess_mask(
+                probs, threshold=0.5, dilate_px=self.cfg.dilate_px, min_area_px=self.cfg.min_area_px
+            )
         if not self.cfg.enabled or self.model is None:
             return np.zeros((h, w), dtype=np.uint8)
 

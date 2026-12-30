@@ -77,6 +77,7 @@ find_library(ORT_LIBRARY
 add_executable(clearview
   src/main.cpp
   src/media/video_reader.cpp
+  src/media/url_resolver.cpp
   src/media/video_writer.cpp
   src/media/image_writer.cpp
   src/ai/ort_engine.cpp

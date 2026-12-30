@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "core/paths.hpp"
+#include "media/url_resolver.hpp"
 
 extern "C" {
 #include <libavutil/imgutils.h>
@@ -69,21 +70,72 @@ bool VideoReader::open(const std::string& raw_uri, bool try_hw_decode, std::stri
   info_.is_live_stream = is_network_uri(uri);
   info_.is_still_image = !info_.is_live_stream && has_image_ext(uri);
 
-  AVDictionary* opts = nullptr;
-  if (info_.is_live_stream) {
-    av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-    av_dict_set(&opts, "rw_timeout", "5000000", 0);   // 5s I/O timeout
+  // Open the input as-is (files, streams, direct media links).
+  auto open_direct = [&]() -> int {
+    AVDictionary* opts = nullptr;
+    if (info_.is_live_stream) {
+      av_dict_set(&opts, "rtsp_transport", "tcp", 0);
+      av_dict_set(&opts, "rw_timeout", "5000000", 0);  // 5s I/O timeout
+      av_dict_set(&opts, "reconnect", "1", 0);
+      av_dict_set(&opts, "reconnect_streamed", "1", 0);
+      av_dict_set(&opts, "fflags", "nobuffer", 0);
+    }
+    int r = avformat_open_input(&fmt_ctx_, uri.c_str(), nullptr, &opts);
+    av_dict_free(&opts);
+    return r;
+  };
+
+  // A video-site page link: FFmpeg would get HTML (or a 403) back. Ask yt-dlp for the real stream
+  // and open it with the headers the site expects. Returns 1 if yt-dlp itself failed.
+  std::string resolve_error;
+  bool resolved = false;
+  auto open_resolved = [&]() -> int {
+    ResolvedStream rs;
+    if (!resolve_page_url(uri, rs, resolve_error)) return 1;
+    resolved = true;
+    AVDictionary* opts = nullptr;
+    std::string headers;
+    for (const auto& [name, value] : rs.headers) {
+      if (name == "User-Agent") {
+        av_dict_set(&opts, "user_agent", value.c_str(), 0);
+      } else {
+        headers += name + ": " + value + "\r\n";
+      }
+    }
+    if (!headers.empty()) av_dict_set(&opts, "headers", headers.c_str(), 0);
     av_dict_set(&opts, "reconnect", "1", 0);
     av_dict_set(&opts, "reconnect_streamed", "1", 0);
-    av_dict_set(&opts, "fflags", "nobuffer", 0);
-  }
+    av_dict_set(&opts, "rw_timeout", "15000000", 0);  // 15s I/O timeout
+    int r = avformat_open_input(&fmt_ctx_, rs.url.c_str(), nullptr, &opts);
+    av_dict_free(&opts);
+    if (r >= 0) {
+      info_.is_live_stream = rs.is_live;  // a resolved video is seekable and has a duration
+      info_.is_still_image = false;
+    }
+    return r;
+  };
 
-  int rc = avformat_open_input(&fmt_ctx_, uri.c_str(), nullptr, &opts);
-  av_dict_free(&opts);
+  const bool is_http = starts_with_ci(uri, "http://") || starts_with_ci(uri, "https://");
+  int rc = 0;
+  if (is_page_url(uri)) {
+    rc = open_resolved();
+    if (rc == 1) rc = open_direct();  // yt-dlp unavailable or failed: try FFmpeg anyway
+  } else {
+    rc = open_direct();
+    // Some page links end in a media extension (e.g. .../File:clip.webm); and some direct links
+    // refuse FFmpeg (403). Either way, let yt-dlp have a go.
+    if (rc < 0 && is_http) {
+      const int direct_rc = rc;
+      rc = open_resolved();
+      if (rc == 1) rc = direct_rc;
+    }
+  }
   if (rc < 0) {
     char buf[256];
     av_strerror(rc, buf, sizeof(buf));
     out_error = std::string("Failed to open '") + uri + "': " + buf;
+    if (resolved) out_error += " (the video stream yt-dlp found was refused)";
+    if (!resolve_error.empty()) out_error += ". " + resolve_error;
     close();
     return false;
   }

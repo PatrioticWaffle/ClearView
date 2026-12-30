@@ -12,6 +12,7 @@
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
 #include "media/image_writer.hpp"
+#include "media/video_reader.hpp"
 #include "ui/app_ui.hpp"
 
 namespace {
@@ -111,6 +112,28 @@ int run_headless_self_test() {
   return 0;
 }
 
+// Open an input without the GUI, decode one frame, and print what was found.
+int run_probe(const std::string& uri) {
+  clearview::VideoReader reader;
+  std::string err;
+  if (!reader.open(uri, /*try_hw_decode=*/false, err)) {
+    std::fprintf(stderr, "Probe FAILED: %s\n", err.c_str());
+    return 1;
+  }
+  const auto& info = reader.info();
+  std::printf("Opened:   %s\n", info.uri.c_str());
+  std::printf("Video:    %dx%d %s @ %.2f fps, %.1f s%s\n", info.width, info.height, info.codec_name.c_str(),
+              info.fps, info.duration_sec, info.is_live_stream ? " (live)" : "");
+  clearview::RgbFrame frame;
+  bool eof = false;
+  if (!reader.read_frame(frame, eof)) {
+    std::fprintf(stderr, "Probe FAILED: could not decode a frame%s\n", eof ? " (end of stream)" : "");
+    return 1;
+  }
+  std::printf("Decoded:  first frame %dx%d\n=== Probe PASSED ===\n", frame.width, frame.height);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -119,8 +142,15 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[i], "--self-test") == 0) {
       return run_headless_self_test();
     }
+    if (std::strcmp(argv[i], "--probe") == 0) {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "--probe needs a file, stream, or page link\n");
+        return 2;
+      }
+      return run_probe(argv[i + 1]);
+    }
     if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-      std::printf("Usage: clearview [image_or_video_or_stream_url] [--self-test]\n");
+      std::printf("Usage: clearview [image_or_video_or_stream_url_or_page_link] [--self-test] [--probe <input>]\n");
       return 0;
     }
     if (argv[i][0] != '\0' && initial_source.empty()) {

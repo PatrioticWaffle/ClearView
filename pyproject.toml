@@ -14,6 +14,9 @@ dependencies = [
     "Pillow>=10.0.0",
     "PyYAML>=6.0.1",
     "tqdm>=4.66.0",
+    # Resolves video-site page links to the actual stream (native app) or downloads them (CLI).
+    # curl-cffi lets it impersonate a browser on sites that refuse plain HTTP clients with 403.
+    "yt-dlp[default,curl-cffi]>=2025.1.1",
 ]
 
 [project.optional-dependencies]

@@ -8,6 +8,7 @@ from pathlib import Path
 from media_restorer.config import default_config_path, load_config
 from media_restorer.pipeline.image_pipeline import process_image_or_folder
 from media_restorer.pipeline.video_pipeline import VIDEO_EXTENSIONS, process_video
+from media_restorer.url_input import download, is_url
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -15,7 +16,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="media-restore",
         description="ClearView: ROCm image & video occlusion restorer, generative refiner, and upscaler.",
     )
-    parser.add_argument("--input", "-i", type=Path, required=True, help="Input image, folder, or video file")
+    parser.add_argument(
+        "--input", "-i", required=True,
+        help="Input image, folder, video file, or video page link (downloaded with yt-dlp)",
+    )
     parser.add_argument("--output", "-o", type=Path, required=True, help="Output file or directory")
     parser.add_argument(
         "--config",
@@ -76,12 +80,19 @@ def main(argv: list[str] | None = None) -> None:
     if args.face_restore:
         cfg.face_detailer.enabled = True
 
-    if args.input.is_file() and args.input.suffix.lower() in VIDEO_EXTENSIONS:
-        out = process_video(args.input, args.output, cfg)
+    if is_url(args.input):
+        print(f"Downloading {args.input} with yt-dlp...")
+        input_path = download(args.input)
+        print(f"Downloaded -> {input_path}")
+    else:
+        input_path = Path(args.input)
+
+    if input_path.is_file() and input_path.suffix.lower() in VIDEO_EXTENSIONS:
+        out = process_video(input_path, args.output, cfg)
         print(f"Saved restored video -> {out}")
     else:
         outs = process_image_or_folder(
-            args.input,
+            input_path,
             args.output,
             cfg,
             save_masks=args.save_masks,

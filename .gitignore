@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local media, datasets, checkpoints, and outputs
+data/
+checkpoints/
+outputs/
+*.pt
+*.pth
+*.safetensors
+*.mp4
+*.mkv
+*.mov

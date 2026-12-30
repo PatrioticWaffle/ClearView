@@ -1,0 +1,87 @@
+# Laptop preset tuned for Debian 13 + AMD Ryzen 7 250 / Radeon 780M iGPU (gfx1103, 12 CUs)
+# Sized for 16 GB total unified DDR5 memory shared between OS, CPU buffers, and iGPU tensors.
+
+runtime:
+  device: "auto"            # Detects ROCm GPU via PyTorch's cuda API
+  dtype: "bfloat16"         # RDNA3 (gfx1103) supports bfloat16; fallback to "float16" if needed
+  num_workers: 1            # Minimal DataLoader worker RAM overhead on 16 GB shared memory
+  seed: 42
+
+segmenter:
+  enabled: true
+  weights: null
+  base_channels: 24         # Leaner than desktop (32) for faster 12-CU iGPU inference/training
+  input_size: 512
+  threshold: 0.45
+  dilate_px: 8
+  min_area_px: 64
+
+inpainter:
+  enabled: true
+  weights: null
+  base_channels: 32         # Lighter FFC-UNet tuned for 12 CUs + unified RAM
+  num_ffc_blocks: 4
+  roi_size: 384             # 384x384 ROI crops run ~1.8x faster than 512x512 on iGPU
+  roi_pad: 64
+  feather_px: 13
+  preserve_mosaic_hint: true
+
+upscaler:
+  enabled: true
+  scale: 4
+  weights: null
+  spandrel_weights: null    # Recommend lightweight SPAN or Real-ESRGAN-compact weights on 780M
+  num_channels: 32
+  num_blocks: 4
+  tile_size: 256            # Safe for 16 GB total unified RAM (keeps peak VRAM/GTT very low)
+  tile_overlap: 24
+
+video:
+  chunk_size: 10            # Small RAM chunk (~60 MB at 1080p) so OS + iGPU stay well under 16 GB
+  temporal_mask_window: 3
+  crf: 20
+  codec: "h264_vaapi"       # Uses Radeon 780M VCN 4.0 hardware encoder; switch to "libx264" if VAAPI unavailable
+  pix_fmt: "yuv420p"
+
+degradation:
+  domain: "hybrid"          # 2D animations + real images
+  patch_size: 384
+  mosaic_prob: 0.45
+  bar_prob: 0.25
+  blur_patch_prob: 0.15
+  clean_negative_prob: 0.15
+  mosaic_min_block: 6
+  mosaic_max_block: 24
+  white_bar_prob: 0.35
+  jpeg_prob: 0.70
+  jpeg_quality_min: 40
+  jpeg_quality_max: 92
+  chroma_subsample_prob: 0.40
+  ringing_prob: 0.30
+  noise_prob: 0.50
+
+training:
+  segmenter:
+    epochs: 35
+    batch_size: 6
+    grad_accum: 3
+    lr: 3.0e-4
+    save_every: 5
+  inpainter:
+    epochs: 60
+    batch_size: 2
+    grad_accum: 8           # Effective batch size 16 safely inside 16 GB unified DDR5
+    lr_g: 2.0e-4
+    lr_d: 1.0e-4
+    gan_weight: 0.05
+    lpips_weight: 0.2
+    save_every: 5
+  upscaler:
+    psnr_epochs: 25
+    gan_epochs: 25
+    lr_patch_size: 96       # 96 LR -> 384 HR at 4x
+    batch_size: 4
+    grad_accum: 4
+    lr_g: 2.0e-4
+    lr_d: 1.0e-4
+    save_every: 5

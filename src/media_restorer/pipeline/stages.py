@@ -1,0 +1,210 @@
+"""Context-managed inference stages with explicit ROCm VRAM loading and offloading."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+import torch
+
+from media_restorer.config import InpainterConfig, SegmenterConfig, UpscalerConfig
+from media_restorer.models.inpainter import FFCInpainter
+from media_restorer.models.segmenter import FrequencyAwareSegmenter
+from media_restorer.models.upscaler import load_upscaler_model
+from media_restorer.utils.device import autocast_context, clear_vram
+from media_restorer.utils.image_ops import (
+    extract_roi_components,
+    feather_composite_roi,
+    postprocess_mask,
+    run_tiled_rgb,
+)
+
+
+def _rgb_to_tensor(img_rgb: np.ndarray, device: torch.device) -> torch.Tensor:
+    t = torch.from_numpy(np.ascontiguousarray(img_rgb)).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+    return t.to(device, non_blocking=True)
+
+
+def _tensor_to_rgb(t: torch.Tensor) -> np.ndarray:
+    arr = t.squeeze(0).detach().float().clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy()
+    return (arr * 255.0 + 0.5).astype(np.uint8)
+
+
+class SegmenterStage:
+    """Stage 1: Detects occlusion/mosaic/bar masks and releases VRAM on exit."""
+
+    def __init__(self, cfg: SegmenterConfig, device: torch.device, dtype: torch.dtype) -> None:
+        self.cfg = cfg
+        self.device = device
+        self.dtype = dtype
+        self.model: FrequencyAwareSegmenter | None = None
+
+    def load(self) -> "SegmenterStage":
+        if not self.cfg.enabled:
+            return self
+        model = FrequencyAwareSegmenter(base_channels=self.cfg.base_channels)
+        if self.cfg.weights:
+            state = torch.load(self.cfg.weights, map_location="cpu", weights_only=True)
+            model.load_state_dict(state["model"] if isinstance(state, dict) and "model" in state else state)
+        self.model = model.to(self.device).eval()
+        return self
+
+    def unload(self) -> None:
+        self.model = None
+        clear_vram()
+
+    def __enter__(self) -> "SegmenterStage":
+        return self.load()
+
+    def __exit__(self, *args) -> None:
+        self.unload()
+
+    def predict_mask(self, frame_rgb: np.ndarray) -> np.ndarray:
+        """Return uint8 binary mask {0, 255} matching frame_rgb HxW."""
+        h, w = frame_rgb.shape[:2]
+        if not self.cfg.enabled or self.model is None:
+            return np.zeros((h, w), dtype=np.uint8)
+
+        # Resize longest edge to input_size (multiple of 16) for fast detection.
+        scale = self.cfg.input_size / max(h, w)
+        if scale < 1.0:
+            nh = max(16, (int(h * scale) // 16) * 16)
+            nw = max(16, (int(w * scale) // 16) * 16)
+            resized = cv2.resize(frame_rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+        else:
+            nh = max(16, (h // 16) * 16)
+            nw = max(16, (w // 16) * 16)
+            resized = cv2.resize(frame_rgb, (nw, nh), interpolation=cv2.INTER_AREA) if (nh != h or nw != w) else frame_rgb
+
+        inp = _rgb_to_tensor(resized, self.device)
+        with torch.inference_mode(), autocast_context(self.device, self.dtype):
+            logits = self.model(inp)
+            probs = torch.sigmoid(logits).squeeze(0).squeeze(0).float().cpu().numpy()
+
+        if probs.shape != (h, w):
+            probs = cv2.resize(probs, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        return postprocess_mask(
+            probs,
+            threshold=self.cfg.threshold,
+            dilate_px=self.cfg.dilate_px,
+            min_area_px=self.cfg.min_area_px,
+        )
+
+
+class InpainterStage:
+    """Stage 2: ROI-cropped FFC-UNet inpainting with feathered compositing."""
+
+    def __init__(self, cfg: InpainterConfig, device: torch.device, dtype: torch.dtype) -> None:
+        self.cfg = cfg
+        self.device = device
+        self.dtype = dtype
+        self.model: FFCInpainter | None = None
+
+    def load(self) -> "InpainterStage":
+        if not self.cfg.enabled:
+            return self
+        model = FFCInpainter(
+            base_channels=self.cfg.base_channels,
+            num_ffc_blocks=self.cfg.num_ffc_blocks,
+        )
+        if self.cfg.weights:
+            state = torch.load(self.cfg.weights, map_location="cpu", weights_only=True)
+            model.load_state_dict(state["model"] if isinstance(state, dict) and "model" in state else state)
+        self.model = model.to(self.device).eval()
+        return self
+
+    def unload(self) -> None:
+        self.model = None
+        clear_vram()
+
+    def __enter__(self) -> "InpainterStage":
+        return self.load()
+
+    def __exit__(self, *args) -> None:
+        self.unload()
+
+    def inpaint_frame(self, frame_rgb: np.ndarray, mask_u8: np.ndarray) -> np.ndarray:
+        """Restore masked regions via padded ROI crops and feather-blend back into frame_rgb."""
+        if not self.cfg.enabled or self.model is None or not mask_u8.any():
+            return frame_rgb
+
+        rois = extract_roi_components(
+            frame_rgb,
+            mask_u8,
+            pad=self.cfg.roi_pad,
+            roi_size=self.cfg.roi_size,
+        )
+        result = frame_rgb.copy()
+        for crop_img, crop_mask, box in rois:
+            img_t = _rgb_to_tensor(crop_img, self.device)
+            mask_t = (
+                torch.from_numpy(crop_mask).unsqueeze(0).unsqueeze(0).float().to(self.device, non_blocking=True) / 255.0
+            )
+            with torch.inference_mode(), autocast_context(self.device, self.dtype):
+                out_t = self.model(
+                    img_t,
+                    mask_t,
+                    preserve_mosaic_hint=self.cfg.preserve_mosaic_hint,
+                )
+            restored_crop = _tensor_to_rgb(out_t)
+            result = feather_composite_roi(
+                result,
+                restored_crop,
+                mask_u8,
+                box,
+                feather_px=self.cfg.feather_px,
+            )
+        return result
+
+
+class UpscalerStage:
+    """Stage 3: Tiled super-resolution (custom CompactSPANUpscaler or Spandrel checkpoint)."""
+
+    def __init__(self, cfg: UpscalerConfig, device: torch.device, dtype: torch.dtype) -> None:
+        self.cfg = cfg
+        self.device = device
+        self.dtype = dtype
+        self.model: torch.nn.Module | None = None
+        self.scale: int = cfg.scale
+
+    def load(self) -> "UpscalerStage":
+        if not self.cfg.enabled:
+            self.scale = 1
+            return self
+        self.model, self.scale = load_upscaler_model(
+            scale=self.cfg.scale,
+            num_channels=self.cfg.num_channels,
+            num_blocks=self.cfg.num_blocks,
+            weights=self.cfg.weights,
+            spandrel_weights=self.cfg.spandrel_weights,
+            device=self.device,
+        )
+        return self
+
+    def unload(self) -> None:
+        self.model = None
+        clear_vram()
+
+    def __enter__(self) -> "UpscalerStage":
+        return self.load()
+
+    def __exit__(self, *args) -> None:
+        self.unload()
+
+    def upscale_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
+        if not self.cfg.enabled or self.model is None:
+            return frame_rgb
+
+        def _upscale_tile(tile_rgb: np.ndarray) -> np.ndarray:
+            t = _rgb_to_tensor(tile_rgb, self.device)
+            with torch.inference_mode(), autocast_context(self.device, self.dtype):
+                out = self.model(t)
+            return _tensor_to_rgb(out)
+
+        return run_tiled_rgb(
+            frame_rgb,
+            fn=_upscale_tile,
+            scale=self.scale,
+            tile_size=self.cfg.tile_size,
+            overlap=self.cfg.tile_overlap,
+        )

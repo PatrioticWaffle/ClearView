@@ -1,0 +1,86 @@
+# Default configuration tuned for a 16 GB ROCm GPU (e.g., RX 7800 XT / 7900 GRE / 6800 XT)
+
+runtime:
+  device: "auto"            # "auto" -> cuda (ROCm/NVIDIA) if available else cpu
+  dtype: "bfloat16"         # Use "bfloat16" on RDNA3+, "float16" on RDNA2, "float32" on CPU
+  num_workers: 4
+  seed: 42
+
+segmenter:
+  enabled: true
+  weights: null             # Path to trained segmenter .pt checkpoint
+  base_channels: 32
+  input_size: 512           # Resize long side for fast detection
+  threshold: 0.45           # Mask binarization threshold
+  dilate_px: 8              # Expand mask slightly to cover mosaic/bar edge artifacts
+  min_area_px: 64           # Ignore tiny false-positive specks
+
+inpainter:
+  enabled: true
+  weights: null             # Path to trained FFC-UNet .pt checkpoint
+  base_channels: 48
+  num_ffc_blocks: 6
+  roi_size: 512             # Crop square ROI around each mask region for 16 GB VRAM efficiency
+  roi_pad: 96               # Context pixels around detected mask
+  feather_px: 15            # Alpha feathering width when compositing back
+  preserve_mosaic_hint: true  # Keep blurred low-frequency RGB under mask as color guidance
+
+upscaler:
+  enabled: true
+  scale: 4                  # 2 or 4
+  weights: null             # Path to custom CompactUpscaler .pt checkpoint
+  spandrel_weights: null    # Optional path to off-the-shelf spandrel model (SPAN, Real-ESRGAN, HAT)
+  num_channels: 48
+  num_blocks: 6
+  tile_size: 512            # Keeps VRAM < 4-6 GB even for 4K/8K outputs
+  tile_overlap: 32
+
+video:
+  chunk_size: 60            # Frames held in system RAM per pass (pass-by-pass GPU offloading)
+  temporal_mask_window: 3   # Odd integer: union masks across N neighboring frames to stop flicker
+  crf: 18                   # Output H.264/H.265 visual quality
+  codec: "libx264"          # Or "libx265" / "h264_vaapi"
+  pix_fmt: "yuv420p"
+
+degradation:
+  domain: "hybrid"          # "hybrid" (2D anime + real photos), "anime2d", or "photo"
+  patch_size: 512
+  mosaic_prob: 0.45
+  bar_prob: 0.25
+  blur_patch_prob: 0.15
+  clean_negative_prob: 0.15  # Hard negatives with empty mask
+  mosaic_min_block: 6
+  mosaic_max_block: 24
+  white_bar_prob: 0.35      # Common in 2D animations/manga alongside black bars
+  jpeg_prob: 0.70
+  jpeg_quality_min: 40
+  jpeg_quality_max: 92
+  chroma_subsample_prob: 0.40  # Simulates YUV420 video/anime chroma bleed
+  ringing_prob: 0.30        # Simulates sharpening halos / Lanczos ringing on 2D lineart
+  noise_prob: 0.50
+
+training:
+  segmenter:
+    epochs: 40
+    batch_size: 16
+    grad_accum: 1
+    lr: 3.0e-4
+    save_every: 5
+  inpainter:
+    epochs: 80
+    batch_size: 6
+    grad_accum: 4           # Effective batch size 24 inside 16 GB VRAM
+    lr_g: 2.0e-4
+    lr_d: 1.0e-4
+    gan_weight: 0.05
+    lpips_weight: 0.2
+    save_every: 5
+  upscaler:
+    psnr_epochs: 30         # Stage 1: L1/Charbonnier warmup
+    gan_epochs: 30          # Stage 2: L1 + LPIPS + PatchGAN fine-tune
+    lr_patch_size: 128      # 128 LR -> 512 HR at scale=4
+    batch_size: 8
+    grad_accum: 2
+    lr_g: 2.0e-4
+    lr_d: 1.0e-4
+    save_every: 5

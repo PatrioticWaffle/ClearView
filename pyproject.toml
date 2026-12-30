@@ -20,6 +20,7 @@ dependencies = [
 # Install PyTorch for ROCm separately using AMD's official ROCm wheel index (see README.md).
 ml = [
     "spandrel>=0.4.0",
+    "safetensors>=0.4.3",
     "lpips>=0.1.4",
     "scenedetect>=0.6.4",
     "onnx>=1.16.0",

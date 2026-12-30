@@ -30,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-inpaint", action="store_true", help="Disable inpainting")
     parser.add_argument("--no-upscale", action="store_true", help="Disable upscaling")
     parser.add_argument("--spandrel-weights", type=Path, default=None, help="Spandrel model (ESRGAN/SwinIR/HAT/DAT/SPAN)")
-    parser.add_argument("--inpaint-backend", choices=["ffc", "sdxl", "propainter"], default=None)
+    parser.add_argument("--inpaint-backend", choices=["ffc", "lama", "sdxl", "propainter"], default=None)
     parser.add_argument("--creativity", type=float, default=None, help="ControlNet Tile denoise (0.1-0.6); enables pass")
     parser.add_argument("--deinterlace", action="store_true", help="Enable pre-upscale de-interlacing")
     parser.add_argument("--deartifact", type=float, default=None, help="Pre-upscale JPEG/macroblock cleanup (0.0-1.0)")

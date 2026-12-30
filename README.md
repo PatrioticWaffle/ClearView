@@ -31,8 +31,8 @@ What it does:
 1. Installs missing system packages with `apt` or `dnf` (RPM Fusion's full FFmpeg on Fedora), and adds you to the `render`/`video` groups on AMD.
 2. Creates `.venv` with the matching PyTorch build (replacing a wrong one) and ClearView's dependencies.
 3. Writes `.clearview-env` and `configs/local.yaml` for this machine. Every `clearview*` command loads them, so you don't need `--config`.
-4. Downloads the Real-ESRGAN anime and photo upscalers into `checkpoints/` (`scripts/download_models.py --list` shows them).
-5. Exports ONNX models into `onnx_models/`: `upscaler_4x.onnx` (anime, loaded by default) and `upscaler_4x_photo.onnx`.
+4. Downloads the Real-ESRGAN anime and photo upscalers and the big-LaMa inpainter into `checkpoints/` (`scripts/download_models.py --list` shows them), and switches `configs/local.yaml` to use them.
+5. Exports ONNX models into `onnx_models/`: `upscaler_4x.onnx` (anime, loaded by default), `upscaler_4x_photo.onnx`, and `inpainter.onnx` (big-LaMa).
 6. Builds ClearView Native against the matching ONNX Runtime and runs its self-test.
 7. Installs the `clearview` command, shell aliases and a desktop launcher, then checks PyTorch can use the GPU.
 
@@ -40,6 +40,7 @@ Options: `--gpu amd|nvidia|cpu` (override detection), `--no-system` (no sudo), `
 
 * **Fedora + NVIDIA:** install the driver first (`sudo dnf install -y akmod-nvidia xorg-x11-drv-nvidia-cuda`, then reboot). The installer stops with this hint if the driver is missing.
 * **AMD:** uses Debian's inbox `amdgpu` driver; don't install Ubuntu's `amdgpu-dkms`. If you get added to the `render`/`video` groups, log out and back in before using the GPU.
+* **Inpainter:** big-LaMa (`inpainter.backend: lama`) fills masked regions using only the pixels around them; it was trained on photos, so on anime it gives smooth, plausible fills rather than drawn detail. It doesn't use the mosaic's colors as a hint the way the custom FFC inpainter (`backend: ffc`, needs training) does. Switch per run with `--inpaint-backend ffc|lama`. On CPU it takes about 4 s per 512×512 masked region.
 * **Re-running** is safe and refreshes `configs/local.yaml`; put lasting changes in the preset it was generated from.
 * **Training on one machine and using the weights on another:** a checkpoint only loads with the same network sizes it was trained with. `default.yaml` and `fedora_rtx5060.yaml` match each other, but `ryzen_780m_laptop.yaml` uses smaller `segmenter`/`inpainter` networks.
 

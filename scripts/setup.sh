@@ -310,7 +310,7 @@ write_local_config() {
   local codec_override=""
   [[ "$GPU" == "nvidia" ]] && codec_override="hevc_nvenc"
   if (( DRY_RUN )); then
-    say "Would write configs/local.yaml from $PRESET (upscaler -> Real-ESRGAN anime if downloaded${codec_override:+, codec $codec_override})"
+    say "Would write configs/local.yaml from $PRESET (upscaler -> Real-ESRGAN anime, inpainter -> big-LaMa, if downloaded${codec_override:+, codec $codec_override})"
     return
   fi
   "$PY" - "$REPO_ROOT" "$PRESET" "$codec_override" "$GPU_DESC" <<'PYEOF'
@@ -324,6 +324,11 @@ cfg = yaml.safe_load((root / preset).read_text(encoding="utf-8")) or {}
 anime = root / "checkpoints" / "RealESRGAN_x4plus_anime_6B.pth"
 if anime.is_file():
     cfg.setdefault("upscaler", {})["spandrel_weights"] = str(anime)
+lama = root / "checkpoints" / "big-lama.safetensors"
+if lama.is_file():
+    inp = cfg.setdefault("inpainter", {})
+    inp["backend"] = "lama"
+    inp["lama_weights"] = str(lama)
 if codec:
     cfg.setdefault("video", {})["codec"] = codec
 header = (

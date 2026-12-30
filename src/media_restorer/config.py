@@ -47,8 +47,9 @@ class SegmenterConfig:
 @dataclass
 class InpainterConfig:
     enabled: bool = True
-    backend: str = "ffc"              # "ffc" | "sdxl" | "propainter"
+    backend: str = "ffc"              # "ffc" | "lama" | "sdxl" | "propainter"
     weights: str | None = None
+    lama_weights: str | None = None   # big-LaMa safetensors (scripts/download_models.py) for backend "lama"
     sdxl_model_path: str | None = None  # Local HF folder or single-file checkpoint for SDXL-Inpaint
     propainter_root: str | None = None  # Optional local ProPainter checkout for video inpainting
     prompt: str = "high quality, detailed, natural texture, sharp focus"

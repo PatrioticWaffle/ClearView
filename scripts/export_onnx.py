@@ -150,7 +150,16 @@ def main() -> None:
             weight_note=note,
         )
 
-    if args.model in ("inpainter", "all"):
+    if args.model in ("inpainter", "all") and cfg.inpainter.backend == "lama" and cfg.inpainter.lama_weights:
+        from media_restorer.models.lama import export_lama_onnx
+
+        out_path = args.output_dir / "inpainter.onnx"
+        Path(str(out_path) + ".data").unlink(missing_ok=True)
+        if args.fp16:
+            print("[export_onnx] LaMa is exported in fp32 (its FFT layers don't support fp16 at these sizes).")
+        export_lama_onnx(cfg.inpainter.lama_weights, out_path)
+        print(f"Exported -> {out_path} (fp32, opset=18, LaMa: {cfg.inpainter.lama_weights})")
+    elif args.model in ("inpainter", "all"):
         inp = FFCInpainter(
             base_channels=cfg.inpainter.base_channels,
             num_ffc_blocks=cfg.inpainter.num_ffc_blocks,

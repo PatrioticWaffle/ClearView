@@ -8,6 +8,7 @@ import torch
 
 from media_restorer.config import InpainterConfig, SegmenterConfig, UpscalerConfig
 from media_restorer.models.inpainter import FFCInpainter
+from media_restorer.models.lama import LAMA_SIZE_MULTIPLE, load_lama
 from media_restorer.models.segmenter import FrequencyAwareSegmenter
 from media_restorer.models.upscaler import load_upscaler_model
 from media_restorer.utils.device import autocast_context, clear_vram
@@ -92,16 +93,25 @@ class SegmenterStage:
 
 
 class InpainterStage:
-    """Stage 2: ROI-cropped FFC-UNet inpainting with feathered compositing."""
+    """Stage 2: ROI-cropped inpainting (custom FFC-UNet or pretrained big-LaMa) with feathered compositing."""
 
     def __init__(self, cfg: InpainterConfig, device: torch.device, dtype: torch.dtype) -> None:
         self.cfg = cfg
         self.device = device
         self.dtype = dtype
-        self.model: FFCInpainter | None = None
+        self.model: torch.nn.Module | None = None
+        self.is_lama = cfg.backend == "lama"
 
     def load(self) -> "InpainterStage":
         if not self.cfg.enabled:
+            return self
+        if self.is_lama:
+            if not self.cfg.lama_weights:
+                raise ValueError(
+                    "inpainter.backend is 'lama' but inpainter.lama_weights is not set "
+                    "(download it with: python scripts/download_models.py --only big-lama)"
+                )
+            self.model = load_lama(self.cfg.lama_weights, self.device)
             return self
         model = FFCInpainter(
             base_channels=self.cfg.base_channels,
@@ -129,11 +139,14 @@ class InpainterStage:
         if not self.cfg.enabled or self.model is None or not mask_u8.any():
             return frame_rgb
 
+        roi_size = self.cfg.roi_size
+        if self.is_lama:  # LaMa needs H and W divisible by 8
+            roi_size = -(-roi_size // LAMA_SIZE_MULTIPLE) * LAMA_SIZE_MULTIPLE
         rois = extract_roi_components(
             frame_rgb,
             mask_u8,
             pad=self.cfg.roi_pad,
-            roi_size=self.cfg.roi_size,
+            roi_size=roi_size,
         )
         result = frame_rgb.copy()
         for crop_img, crop_mask, box in rois:
@@ -141,12 +154,22 @@ class InpainterStage:
             mask_t = (
                 torch.from_numpy(crop_mask).unsqueeze(0).unsqueeze(0).float().to(self.device, non_blocking=True) / 255.0
             )
-            with torch.inference_mode(), autocast_context(self.device, self.dtype):
-                out_t = self.model(
-                    img_t,
-                    mask_t,
-                    preserve_mosaic_hint=self.cfg.preserve_mosaic_hint,
-                )
+            if self.is_lama:
+                # Resizing the crop smears hole/mosaic colors a pixel or two past the mask edge, and LaMa
+                # fills from the boundary it sees, so a dark or blocky ring would bleed into the fill.
+                # Grow LaMa's mask over that ring; compositing below still uses the original mask.
+                lama_mask = cv2.dilate((crop_mask > 127).astype(np.uint8), np.ones((5, 5), np.uint8))
+                lama_mask_t = torch.from_numpy(lama_mask).unsqueeze(0).unsqueeze(0).float().to(self.device)
+                # LaMa uses torch.fft, which on GPU only supports power-of-two sizes in half precision; use float32.
+                with torch.inference_mode():
+                    out_t = self.model(img_t, lama_mask_t)
+            else:
+                with torch.inference_mode(), autocast_context(self.device, self.dtype):
+                    out_t = self.model(
+                        img_t,
+                        mask_t,
+                        preserve_mosaic_hint=self.cfg.preserve_mosaic_hint,
+                    )
             restored_crop = _tensor_to_rgb(out_t)
             result = feather_composite_roi(
                 result,

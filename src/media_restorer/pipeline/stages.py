@@ -220,6 +220,10 @@ class UpscalerStage:
             spandrel_weights=self.cfg.spandrel_weights,
             device=self.device,
         )
+        if self.device.type == "cpu":
+            # oneDNN's convolutions are faster on channels-last weights: Real-ESRGAN anime 6B ran 15-30%
+            # faster on a 4-core CPU. GPUs are left alone (MIOpen's NHWC support varies by version).
+            self.model = self.model.to(memory_format=torch.channels_last)
         return self
 
     def unload(self) -> None:

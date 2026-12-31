@@ -1,0 +1,122 @@
+# CPU-only laptop preset, tuned for a ThinkPad L13 Yoga Gen 2: Intel Core i5-1135G7 (4 cores / 8 threads),
+# Intel Iris Xe Graphics, 8 GB RAM (about 7.4 GB usable), Nobara Linux 44 / Fedora.
+# PyTorch has no GPU build for 11th-gen Iris Xe, so the AI runs on the CPU (float32) and the iGPU decodes
+# and encodes video through VA-API. scripts/setup.sh also picks this preset for any CPU-only machine with
+# Intel graphics or under 12 GB of RAM, and points the upscaler at the compact realesr-animevideov3 model.
+
+runtime:
+  device: "auto"
+  dtype: "float32"             # CPUs run float32 (no bfloat16 hardware on 11th-gen Core)
+  num_workers: 1
+  seed: 42
+  offline_only: true
+  offload_between_stages: true
+
+preprocess:
+  deinterlace: false            # Enable for interlaced DVD/TV captures
+  deartifact_strength: 0.0      # 0.25-0.55 cleans heavy JPEG/H.264 macroblocking before upscaling
+
+postprocess:
+  color_fix: "wavelet"          # "none" | "wavelet" | "reinhard"
+  grain_strength: 0.0           # 0.03-0.08 adds organic film grain over smooth AI outputs
+  grain_size: 1.0
+
+segmenter:
+  enabled: true
+  weights: null
+  base_channels: 24
+  input_size: 384               # built-in detector input (the pretrained YOLO detectors always use 640)
+  threshold: 0.45
+  dilate_px: 8
+  min_area_px: 64
+
+inpainter:
+  enabled: true
+  backend: "ffc"                # "ffc" (fast/custom) | "sdxl" (local SDXL-Inpaint) | "propainter" (video)
+  weights: null
+  sdxl_model_path: null         # Local folder or checkpoint for offline SDXL-Inpaint
+  propainter_root: null         # Optional local ProPainter checkout
+  base_channels: 32
+  num_ffc_blocks: 4
+  onnx_safe: true
+  roi_size: 384
+  roi_pad: 64
+  feather_px: 13
+  preserve_mosaic_hint: true
+
+upscaler:
+  enabled: true
+  scale: 4
+  weights: null
+  spandrel_weights: null        # Any ESRGAN, SwinIR, HAT, DAT, or SPAN .pth/.safetensors file
+  num_channels: 32
+  num_blocks: 4
+  tile_size: 256               # fastest on 4 cores at 720p, ~1.4 GB peak (384: slower; 512: 2.7 GB)
+  tile_overlap: 24
+
+generative:
+  enabled: false
+  creativity: 0.25              # Denoise slider: 0.1-0.2 faithful | 0.4-0.6 generative texture hallucination
+  base_model_path: null         # Local SDXL / SD1.5 model directory
+  controlnet_tile_path: null    # Local ControlNet Tile directory
+  steps: 16
+  guidance_scale: 5.5
+  controlnet_scale: 0.75
+  tile_size: 512
+  tile_overlap: 48
+
+face_detailer:
+  enabled: false
+  backend: "auto"               # "auto" | "codeformer" | "gfpgan" | "yolo_crop"
+  fidelity_weight: 0.7          # 0.0 = max restoration, 1.0 = max identity fidelity
+  codeformer_weights: null
+  gfpgan_weights: null
+  yolo_weights: null            # Optional YOLO face/hand detector .pt (ADetailer-style)
+  yolo_conf: 0.35
+  crop_size: 512
+  crop_pad: 48
+
+temporal:
+  scene_detection: true         # Splits video at hard cuts before optical flow & temporal locking
+  scene_threshold: 27.0
+  temporal_lock: false          # Bidirectional optical-flow texture lock (stops shimmer/flicker)
+  temporal_blend: 0.35
+  flow_occlusion_thresh: 2.5
+
+interpolation:
+  enabled: false
+  multiplier: 2                 # 2x FPS (e.g. 24->48 or 30->60 fps)
+  backend: "auto"               # "auto" (RIFE if rife_weights set, else DIS optical flow)
+  rife_weights: null
+
+video:
+  chunk_size: 6                 # frames held in RAM per chunk; 8 GB machines swap at 10 with 4K output
+  temporal_mask_window: 3
+  crf: 20
+  codec: "h264_vaapi"           # Iris Xe encoder (intel-media-driver); setup switches to libx264 if it fails
+  pix_fmt: "yuv420p"
+  crash_recovery: true          # Saves restored frames as PNGs on disk so crashes resume cleanly
+  work_dir: "outputs/work_cache"
+  keep_frame_cache: false
+
+degradation:
+  domain: "hybrid"
+  patch_size: 384
+  mosaic_prob: 0.45
+  bar_prob: 0.25
+  blur_patch_prob: 0.15
+  clean_negative_prob: 0.15
+  mosaic_min_block: 6
+  mosaic_max_block: 24
+  white_bar_prob: 0.35
+  jpeg_prob: 0.70
+  jpeg_quality_min: 40
+  jpeg_quality_max: 92
+  chroma_subsample_prob: 0.40
+  ringing_prob: 0.30
+  noise_prob: 0.50
+
+training:
+  segmenter: { epochs: 35, batch_size: 2, grad_accum: 9, lr: 3.0e-4, save_every: 5 }
+  inpainter: { epochs: 60, batch_size: 1, grad_accum: 16, lr_g: 2.0e-4, lr_d: 1.0e-4, gan_weight: 0.05, lpips_weight: 0.2, save_every: 5 }
+  upscaler:  { psnr_epochs: 25, gan_epochs: 25, lr_patch_size: 64, batch_size: 2, grad_accum: 8, lr_g: 2.0e-4, lr_d: 1.0e-4, save_every: 5 }

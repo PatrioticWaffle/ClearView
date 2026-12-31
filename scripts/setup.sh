@@ -240,10 +240,12 @@ fi
 
 if [[ "$GPU" == "amd" ]]; then
   NEED_GROUPS=()
-  for g in render video; do id -nG "$USER" | tr ' ' '\n' | grep -qx "$g" || NEED_GROUPS+=("$g"); done
+  # $USER is unset under su without login, in containers and in some service shells; set -u would abort.
+  ME="${USER:-$(id -un)}"
+  for g in render video; do id -nG "$ME" | tr ' ' '\n' | grep -qx "$g" || NEED_GROUPS+=("$g"); done
   if (( ${#NEED_GROUPS[@]} )); then
-    say "Adding $USER to GPU groups: ${NEED_GROUPS[*]} (log out and back in afterwards)"
-    run sudo usermod -aG "$(IFS=,; echo "${NEED_GROUPS[*]}")" "$USER"
+    say "Adding $ME to GPU groups: ${NEED_GROUPS[*]} (log out and back in afterwards)"
+    run sudo usermod -aG "$(IFS=,; echo "${NEED_GROUPS[*]}")" "$ME"
     GROUPS_CHANGED=1
   fi
 fi

@@ -21,9 +21,15 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 DEBIAN = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nID=debian\n'
 FEDORA = 'PRETTY_NAME="Fedora Linux 43 (Workstation Edition)"\nID=fedora\n'
+NOBARA = 'PRETTY_NAME="Nobara Linux 44 (KDE Plasma Desktop Edition)"\nID=nobara\nID_LIKE="rhel centos fedora"\n'
 
 LSPCI_AMD = "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] [1002:15bf]"
 LSPCI_NVIDIA = "01:00.0 VGA compatible controller [0300]: NVIDIA Corporation [10de:2d05]"
+LSPCI_IRIS_XE = (
+    "00:02.0 VGA compatible controller [0300]: Intel Corporation TigerLake-LP GT2 [Iris Xe Graphics] [8086:9a49] (rev 01)"
+)
+MEM_8GB_LAPTOP = 7_759_000  # kB, as /proc/meminfo reports 7.4 GiB usable of 8 GB
+MEM_16GB = 15_900_000
 
 
 def _nvidia_smi_script(name: str, mem_mib: int, cuda: str) -> str:
@@ -39,11 +45,20 @@ esac
 
 @unittest.skipUnless(shutil.which("bash"), "bash not available")
 class TestSetupDetection(unittest.TestCase):
-    def _run(self, os_release: str, amd_nodes=(), lspci: str = "", nvidia_smi: str | None = None, extra_args=()):
+    def _run(
+        self,
+        os_release: str,
+        amd_nodes=(),
+        lspci: str = "",
+        nvidia_smi: str | None = None,
+        extra_args=(),
+        mem_kb: int = MEM_16GB,
+    ):
         """amd_nodes: iterable of (gfx_target_version, render_minor, vram_mib). Returns (rc, output)."""
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             (t / "os-release").write_text(os_release)
+            (t / "meminfo").write_text(f"MemTotal:       {mem_kb} kB\nMemFree:        1000000 kB\n")
 
             kfd = t / "kfd"
             drm = t / "drm"
@@ -78,6 +93,7 @@ class TestSetupDetection(unittest.TestCase):
                 CLEARVIEW_OS_RELEASE=str(t / "os-release"),
                 CLEARVIEW_KFD_NODES=str(kfd),
                 CLEARVIEW_DRM_CLASS=str(drm),
+                CLEARVIEW_MEMINFO=str(t / "meminfo"),
             )
             proc = subprocess.run(
                 ["bash", str(SETUP), "--dry-run", "--no-system", *extra_args],
@@ -143,6 +159,39 @@ class TestSetupDetection(unittest.TestCase):
         rc, out = self._run(FEDORA, lspci=LSPCI_NVIDIA)
         self.assertNotEqual(rc, 0)
         self.assertIn("akmod-nvidia", out)
+
+    def test_nobara_thinkpad_iris_xe_8gb(self) -> None:
+        # ThinkPad L13 Yoga Gen 2: i5-1135G7, Iris Xe, 8 GB RAM, Nobara 44.
+        rc, out = self._run(NOBARA, lspci=LSPCI_IRIS_XE, mem_kb=MEM_8GB_LAPTOP)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Nobara Linux 44 (KDE Plasma Desktop Edition) (fedora)", out)
+        self.assertIn("CPU only (Intel TigerLake-LP GT2 [Iris Xe Graphics] used for video decode/encode)", out)
+        self.assertIn("Memory:        7577 MiB", out)
+        self.assertIn("PyTorch build: cpu", out)
+        self.assertIn("configs/intel_iris_xe_laptop.yaml", out)
+        self.assertIn("upscaler -> Real-ESRGAN anime video (compact", out)
+        self.assertIn("setup_onnxruntime.sh --cpu", out)
+        self.assertNotIn("HSA_OVERRIDE", out)
+        self.assertNotIn("MIOPEN_FIND_MODE", out)
+        self.assertNotIn("--fp16", out)
+
+    def test_cpu_only_low_ram_gets_the_small_preset(self) -> None:
+        rc, out = self._run(DEBIAN, mem_kb=MEM_8GB_LAPTOP)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("GPU:           none (CPU only)", out)
+        self.assertIn("configs/intel_iris_xe_laptop.yaml", out)
+
+    def test_intel_plus_nvidia_laptop_uses_nvidia(self) -> None:
+        # Optimus laptops list the Intel iGPU too; the NVIDIA card must still win.
+        rc, out = self._run(
+            FEDORA,
+            lspci=f"{LSPCI_IRIS_XE}\n{LSPCI_NVIDIA}",
+            nvidia_smi=_nvidia_smi_script("NVIDIA GeForce RTX 5060", 8151, "13.0"),
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PyTorch build: cu130", out)
+        self.assertIn("configs/fedora_rtx5060.yaml", out)
+        self.assertNotIn("intel_iris_xe_laptop", out)
 
     def test_nvidia_driver_too_old_stops(self) -> None:
         rc, out = self._run(

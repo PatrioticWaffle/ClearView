@@ -58,6 +58,17 @@ MODELS: list[ModelSpec] = [
         purpose="4x upscaler for real photos / camera footage",
         license="BSD-3-Clause",
     ),
+    # Real-ESRGAN's compact (SRVGGNet) model for anime video: about 12x faster than the anime 6B model on
+    # a 4-core CPU (720p frame: ~4 s vs ~50 s), so the CPU-only laptop preset uses it.
+    ModelSpec(
+        key="realesrgan-animevideo",
+        filename="realesr-animevideov3.pth",
+        url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth",
+        size_bytes=2_504_012,
+        purpose="Fast compact 4x upscaler for anime video (for CPU-only machines)",
+        license="BSD-3-Clause",
+        sha256="b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d",
+    ),
     # Sanster's big-lama.pt is TorchScript, which PyTorch 2.16+ can no longer load (torch.jit.load
     # was removed). This is the same generator converted to a plain safetensors state dict; keys use a
     # "generator." prefix, which media_restorer.models.lama maps onto spandrel's LaMa.

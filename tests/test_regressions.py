@@ -217,6 +217,24 @@ class TestUpscaleSpeedPaths(unittest.TestCase):
         self.assertEqual(new.shape, (140, 202, 3))
         self.assertLessEqual(np.abs(old - new).max(), 1)  # old path rounded each tile before blending
 
+    def test_cpu_upscaler_is_channels_last_and_unchanged(self) -> None:
+        import numpy as np
+        import torch
+
+        from media_restorer.config import UpscalerConfig
+        from media_restorer.pipeline.stages import UpscalerStage
+
+        torch.manual_seed(0)
+        cfg = UpscalerConfig(scale=2, num_channels=8, num_blocks=1, tile_size=48, tile_overlap=8)
+        stage = UpscalerStage(cfg, torch.device("cpu"), torch.float32).load()
+        weight = next(p for p in stage.model.parameters() if p.dim() == 4)
+        self.assertTrue(weight.is_contiguous(memory_format=torch.channels_last))
+        frame = np.random.default_rng(2).integers(0, 256, (40, 56, 3), dtype=np.uint8)
+        fast = stage.upscale_frame(frame).astype(int)
+        stage.model = stage.model.to(memory_format=torch.contiguous_format)
+        plain = stage.upscale_frame(frame).astype(int)
+        self.assertLessEqual(np.abs(fast - plain).max(), 1)
+
     def test_wavelet_single_pass_matches_two_pass(self) -> None:
         import cv2
         import numpy as np

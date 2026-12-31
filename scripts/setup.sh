@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# ClearView one-command setup for Debian/Ubuntu and Fedora, on AMD (ROCm), NVIDIA (CUDA) or CPU.
+# ClearView one-command setup for Debian/Ubuntu and Fedora (incl. Nobara), on AMD (ROCm), NVIDIA (CUDA) or CPU.
 #
 # Detects the OS and GPU, then:
 #   1. installs missing system packages (apt or dnf; asks for sudo only if something is missing)
 #   2. creates .venv with the matching PyTorch build (ROCm / CUDA / CPU) and ClearView's deps
 #   3. picks a hardware preset and writes configs/local.yaml + .clearview-env for this machine
-#   4. downloads pretrained upscalers (Real-ESRGAN anime + photo) into checkpoints/
+#   4. downloads pretrained upscalers, inpainter and censor detectors into checkpoints/
 #   5. exports ONNX models for the native app into onnx_models/
 #   6. builds ClearView Native against the matching ONNX Runtime and runs its self-test
 #   7. installs the `clearview` command, aliases and desktop launcher
@@ -28,6 +28,7 @@ DO_NATIVE=1
 OS_RELEASE="${CLEARVIEW_OS_RELEASE:-/etc/os-release}"
 KFD_NODES="${CLEARVIEW_KFD_NODES:-/sys/class/kfd/kfd/topology/nodes}"
 DRM_CLASS="${CLEARVIEW_DRM_CLASS:-/sys/class/drm}"
+MEMINFO="${CLEARVIEW_MEMINFO:-/proc/meminfo}"
 
 usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
@@ -63,11 +64,13 @@ run() {
 # ---------------------------------------------------------------------------------------------
 detect_os() {
   OS_FAMILY="other"
+  OS_ID=""
   OS_NAME="unknown"
   if [[ -r "$OS_RELEASE" ]]; then
     # shellcheck source=/dev/null
     . "$OS_RELEASE"
     OS_NAME="${PRETTY_NAME:-${ID:-unknown}}"
+    OS_ID="${ID:-}"
     case " ${ID:-} ${ID_LIKE:-} " in
       *" debian "*|*" ubuntu "*) OS_FAMILY="debian" ;;
       *" fedora "*|*" rhel "*) OS_FAMILY="fedora" ;;
@@ -114,12 +117,37 @@ detect_nvidia() {
   fi
 }
 
+# Sets INTEL_GPU_NAME when Intel graphics are present (e.g. "TigerLake-LP GT2 [Iris Xe Graphics]").
+# Falls back to sysfs, since lspci (pciutils) may not be installed yet on a fresh system.
+detect_intel() {
+  INTEL_GPU_NAME=""
+  if command -v lspci >/dev/null 2>&1; then
+    INTEL_GPU_NAME="$(lspci -nn 2>/dev/null | grep -E 'VGA|3D|Display' | grep '\[8086:' | head -n1 \
+      | sed -E 's/^[^:]*:[^:]*: *//; s/ *\[8086:[0-9a-fA-F]{4}\].*$//; s/^Intel Corporation //' || true)"
+  fi
+  if [[ -z "$INTEL_GPU_NAME" ]]; then
+    local v
+    for v in "$DRM_CLASS"/*/device/vendor; do
+      if [[ -r "$v" && "$(cat "$v")" == "0x8086" ]]; then INTEL_GPU_NAME="Intel graphics"; break; fi
+    done
+  fi
+  return 0
+}
+
+# Sets MEM_MB (total RAM in MiB; 0 if unknown).
+detect_memory() {
+  MEM_MB="$(awk '/^MemTotal:/ {print int($2 / 1024)}' "$MEMINFO" 2>/dev/null || true)"
+  [[ "$MEM_MB" =~ ^[0-9]+$ ]] || MEM_MB=0
+}
+
 # version_ge A B  -> true if A >= B (dotted versions)
 version_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]; }
 
 detect_os
 detect_amd
 detect_nvidia
+detect_intel
+detect_memory
 
 GPU="$GPU_CHOICE"
 CPU_REASON=""
@@ -176,7 +204,17 @@ case "$GPU" in
     ;;
   cpu)
     TORCH_INDEX="cpu"; ORT_MODE="cpu"; PRESET="configs/ryzen_780m_laptop.yaml"; GPU_DESC="none (CPU only)"
-    [[ -n "$CPU_REASON" ]] && GPU_DESC="CPU only (AMD $AMD_GFX present but not used)"
+    if [[ -n "$CPU_REASON" ]]; then
+      GPU_DESC="CPU only (AMD $AMD_GFX present but not used)"
+    elif [[ -n "$INTEL_GPU_NAME" ]]; then
+      # PyTorch's Intel GPU (XPU) build doesn't support Iris Xe / UHD iGPUs, so they only do video work.
+      GPU_DESC="CPU only (Intel $INTEL_GPU_NAME used for video decode/encode)"
+      CPU_REASON="PyTorch has no GPU build for this Intel iGPU, so the AI runs on the CPU; the iGPU handles video through VA-API."
+    fi
+    # Small CPU-only machines (Iris Xe laptops, 8 GB RAM) get the compact upscaler and smaller chunks.
+    if [[ -n "$INTEL_GPU_NAME" && -z "$AMD_GFX" ]] || (( MEM_MB > 0 && MEM_MB < 12288 )); then
+      PRESET="configs/intel_iris_xe_laptop.yaml"
+    fi
     ;;
   *) die "Unknown --gpu value: $GPU (use auto, amd, nvidia or cpu)" ;;
 esac
@@ -184,6 +222,7 @@ esac
 step "Detected"
 say "OS:            $OS_NAME ($OS_FAMILY)"
 say "GPU:           $GPU_DESC"
+(( MEM_MB > 0 )) && say "Memory:        $MEM_MB MiB"
 say "PyTorch build: $TORCH_INDEX"
 say "Preset:        $PRESET -> configs/local.yaml"
 [[ -n "$CPU_REASON" ]] && say "Note:          $CPU_REASON"
@@ -203,6 +242,7 @@ elif [[ "$OS_FAMILY" == "debian" ]]; then
         ffmpeg libavformat-dev libavcodec-dev libswscale-dev libavutil-dev
         libsdl2-dev libgl1-mesa-dev zenity libatomic1)
   [[ "$GPU" == "amd" ]] && PKGS+=(mesa-va-drivers vainfo)
+  [[ -n "$INTEL_GPU_NAME" ]] && PKGS+=(intel-media-va-driver vainfo)
   MISSING=()
   for p in "${PKGS[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || MISSING+=("$p"); done
   if (( ${#MISSING[@]} )); then
@@ -213,7 +253,10 @@ elif [[ "$OS_FAMILY" == "debian" ]]; then
     say "All packages already installed."
   fi
 elif [[ "$OS_FAMILY" == "fedora" ]]; then
-  if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
+  # Nobara ships RPM Fusion already (with its own repo files), so only add it where it's missing.
+  if [[ "$OS_ID" == "nobara" ]] || compgen -G "/etc/yum.repos.d/*rpmfusion*free*.repo" >/dev/null; then
+    :
+  elif ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
     say "Enabling RPM Fusion (full FFmpeg with NVENC/NVDEC/HEVC)..."
     FEDORA_VER="$(rpm -E %fedora)"
     run sudo dnf install -y \
@@ -228,6 +271,13 @@ elif [[ "$OS_FAMILY" == "fedora" ]]; then
         ffmpeg ffmpeg-devel SDL2-devel mesa-libGL-devel zenity)
   MISSING=()
   for p in "${PKGS[@]}"; do rpm -q "$p" >/dev/null 2>&1 || MISSING+=("$p"); done
+  # Iris Xe / UHD video encode: RPM Fusion's full intel-media-driver (Fedora's libva-intel-media-driver
+  # lacks the H.264/HEVC encoders). Either one counts as installed; setup tests the encoder later anyway.
+  if [[ -n "$INTEL_GPU_NAME" ]] && ! rpm -q intel-media-driver >/dev/null 2>&1 \
+      && ! rpm -q libva-intel-media-driver >/dev/null 2>&1; then
+    MISSING+=(intel-media-driver)
+  fi
+  [[ -n "$INTEL_GPU_NAME" ]] && ! rpm -q libva-utils >/dev/null 2>&1 && MISSING+=(libva-utils)
   if (( ${#MISSING[@]} )); then
     say "Installing: ${MISSING[*]}"
     run sudo dnf install -y "${MISSING[@]}"
@@ -240,10 +290,12 @@ fi
 
 if [[ "$GPU" == "amd" ]]; then
   NEED_GROUPS=()
-  for g in render video; do id -nG "$USER" | tr ' ' '\n' | grep -qx "$g" || NEED_GROUPS+=("$g"); done
+  # $USER is unset under su without login, in containers and in some service shells; set -u would abort.
+  ME="${USER:-$(id -un)}"
+  for g in render video; do id -nG "$ME" | tr ' ' '\n' | grep -qx "$g" || NEED_GROUPS+=("$g"); done
   if (( ${#NEED_GROUPS[@]} )); then
-    say "Adding $USER to GPU groups: ${NEED_GROUPS[*]} (log out and back in afterwards)"
-    run sudo usermod -aG "$(IFS=,; echo "${NEED_GROUPS[*]}")" "$USER"
+    say "Adding $ME to GPU groups: ${NEED_GROUPS[*]} (log out and back in afterwards)"
+    run sudo usermod -aG "$(IFS=,; echo "${NEED_GROUPS[*]}")" "$ME"
     GROUPS_CHANGED=1
   fi
 fi
@@ -281,6 +333,15 @@ else
   fi
 fi
 run "$PY" -m pip install -e ".[ml,dev]"
+# The pretrained censor detectors run through ONNX Runtime's Python package. Step 6 installs the matching
+# build for the native app; with --no-native install it here, or the CLI can't load the detector.
+if (( ! DO_NATIVE )) && ! { [[ -x "$PY" ]] && "$PY" -c "import onnxruntime" 2>/dev/null; }; then
+  case "$ORT_MODE" in
+    cuda) run "$PY" -m pip install onnxruntime-gpu ;;
+    rocm) run "$PY" -m pip install onnxruntime-rocm || run "$PY" -m pip install onnxruntime ;;
+    *)    run "$PY" -m pip install onnxruntime ;;
+  esac
+fi
 
 # ---------------------------------------------------------------------------------------------
 # 3. Per-machine config
@@ -307,11 +368,32 @@ else
 fi
 
 # local.yaml is (re)generated after the model download so it can point at the weights.
+# True if FFmpeg can encode with the given VA-API encoder on the render node the pipeline uses.
+vaapi_encoder_works() {
+  command -v ffmpeg >/dev/null 2>&1 || return 1
+  ffmpeg -hide_banner -loglevel error -vaapi_device /dev/dri/renderD128 \
+    -f lavfi -i testsrc=size=256x144:duration=0.2 -vf 'format=nv12,hwupload' -c:v "$1" -f null - \
+    >/dev/null 2>&1
+}
+
 write_local_config() {
   local codec_override=""
-  [[ "$GPU" == "nvidia" ]] && codec_override="hevc_nvenc"
+  local preset_codec
+  preset_codec="$(sed -nE 's/^[[:space:]]*codec:[[:space:]]*"?([A-Za-z0-9_]+)"?.*/\1/p' "$REPO_ROOT/$PRESET" | head -n1)"
+  local upscaler_desc="Real-ESRGAN anime"
+  [[ "$PRESET" == *intel_iris_xe_laptop* ]] && upscaler_desc="Real-ESRGAN anime video (compact, fast on CPU)"
+  if [[ "$GPU" == "nvidia" ]]; then
+    codec_override="hevc_nvenc"
+  elif [[ "$preset_codec" == *_vaapi ]] && (( ! DRY_RUN )); then
+    if vaapi_encoder_works "$preset_codec"; then
+      say "Hardware video encoder $preset_codec works."
+    else
+      warn "Hardware encoder $preset_codec doesn't work here (missing VA-API driver?); using libx264."
+      codec_override="libx264"
+    fi
+  fi
   if (( DRY_RUN )); then
-    say "Would write configs/local.yaml from $PRESET (upscaler -> Real-ESRGAN anime, inpainter -> big-LaMa, if downloaded${codec_override:+, codec $codec_override})"
+    say "Would write configs/local.yaml from $PRESET (upscaler -> $upscaler_desc, inpainter -> big-LaMa, if downloaded${codec_override:+, codec $codec_override})"
     return
   fi
   "$PY" - "$REPO_ROOT" "$PRESET" "$codec_override" "$GPU_DESC" "$GPU" <<'PYEOF'
@@ -321,13 +403,18 @@ from pathlib import Path
 import yaml
 
 root, preset, codec, gpu_desc, gpu = Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:6]
+compact = root / "checkpoints" / "realesr-animevideov3.pth"
+use_compact = "intel_iris_xe_laptop" in preset.name and compact.is_file()
 cfg = yaml.safe_load((root / preset).read_text(encoding="utf-8")) or {}
 if gpu == "amd":
     # bfloat16 convolutions take a slow path in MIOpen on RDNA3: Real-ESRGAN ran 4x slower than float16
     # on an RX 7800 XT.
     cfg.setdefault("runtime", {})["dtype"] = "float16"
 anime = root / "checkpoints" / "RealESRGAN_x4plus_anime_6B.pth"
-if anime.is_file():
+if use_compact:
+    # ~12x faster than the anime 6B model on a 4-core CPU; the 6B model stays available for stills.
+    cfg.setdefault("upscaler", {})["spandrel_weights"] = str(compact)
+elif anime.is_file():
     cfg.setdefault("upscaler", {})["spandrel_weights"] = str(anime)
 # Pretrained censor detector: kitsumed's covers 2D/anime bars and mosaics, which is ClearView's main
 # use; --detector lada / lada-fast switches to the live-action mosaic detectors per run.
@@ -345,6 +432,8 @@ header = (
     "# Re-running setup overwrites this file; put lasting changes in the preset instead.\n"
     f"# Photo/camera footage: pass --spandrel-weights {root / 'checkpoints' / 'RealESRGAN_x4plus.pth'}\n"
 )
+if use_compact:
+    header += f"# Sharper anime stills (slower, ~50 s per 720p frame on 4 cores): --spandrel-weights {anime}\n"
 out = root / "configs" / "local.yaml"
 out.write_text(header + yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 print(f"[ClearView] Wrote {out}")

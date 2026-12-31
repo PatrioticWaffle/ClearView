@@ -8,7 +8,7 @@ A modular PyTorch + Native C++20 pipeline and custom training scaffold for **2D 
 
 ---
 
-## 1. One-Command Setup (Debian/Ubuntu or Fedora; AMD, NVIDIA, or CPU)
+## 1. One-Command Setup (Debian/Ubuntu, Fedora or Nobara; AMD, NVIDIA, Intel or CPU)
 
 ```bash
 git clone https://github.com/PatrioticWaffle/ClearView.git
@@ -25,14 +25,15 @@ The installer detects the OS and GPU and sets everything up to match:
 | AMD Radeon 780M / 760M iGPU (gfx1103) | CPU | `ryzen_780m_laptop.yaml` | ROCm hangs this GPU on real models. `--gpu amd` forces ROCm (sets `HSA_OVERRIDE_GFX_VERSION=11.0.0` and `MIOPEN_FIND_MODE=FAST`) |
 | NVIDIA RTX with 10 GB VRAM or less (e.g. RTX 5060 8 GB) | CUDA 12.8 / 13.0 / 13.2 (newest the driver supports) | `fedora_rtx5060.yaml` | FP16 ONNX, `hevc_nvenc` |
 | NVIDIA RTX with more VRAM | as above | `default.yaml` | `hevc_nvenc` |
-| No supported GPU | CPU | `ryzen_780m_laptop.yaml` | |
+| Intel Iris Xe / UHD iGPU, or any CPU-only machine with under 12 GB RAM (e.g. ThinkPad L13 Yoga Gen 2: i5-1135G7, 8 GB) | CPU | `intel_iris_xe_laptop.yaml` | AI on the CPU; the iGPU encodes video (`h264_vaapi`). Uses the compact anime-video upscaler |
+| No supported GPU, 12 GB+ RAM | CPU | `ryzen_780m_laptop.yaml` | |
 
 What it does:
-1. Installs missing system packages with `apt` or `dnf` (RPM Fusion's full FFmpeg on Fedora), and adds you to the `render`/`video` groups on AMD.
+1. Installs missing system packages with `apt` or `dnf` (RPM Fusion's full FFmpeg on Fedora; Nobara already has RPM Fusion), Intel's VA-API video driver on Intel graphics, and adds you to the `render`/`video` groups on AMD.
 2. Creates `.venv` with the matching PyTorch build (replacing a wrong one) and ClearView's dependencies.
 3. Writes `.clearview-env` and `configs/local.yaml` for this machine. Every `clearview*` command loads them, so you don't need `--config`.
-4. Downloads the Real-ESRGAN anime and photo upscalers and the big-LaMa inpainter into `checkpoints/` (`scripts/download_models.py --list` shows them), and switches `configs/local.yaml` to use them.
-5. Exports ONNX models into `onnx_models/`: `upscaler_4x.onnx` (anime, loaded by default), `upscaler_4x_photo.onnx`, and `inpainter.onnx` (big-LaMa).
+4. Downloads the Real-ESRGAN anime, anime-video (compact) and photo upscalers, the big-LaMa inpainter and the censor detectors into `checkpoints/` (`scripts/download_models.py --list` shows them), and switches `configs/local.yaml` to use them. If the preset's VA-API encoder doesn't work on this machine it switches to `libx264`.
+5. Exports ONNX models into `onnx_models/`: `upscaler_4x.onnx` (anime, loaded by default; the compact anime-video model on the CPU-only laptop preset), `upscaler_4x_photo.onnx`, and `inpainter.onnx` (big-LaMa).
 6. Builds ClearView Native against the matching ONNX Runtime and runs its self-test.
 7. Installs the `clearview` command, shell aliases and a desktop launcher, then checks PyTorch can use the GPU.
 
@@ -44,7 +45,7 @@ Options: `--gpu amd|nvidia|cpu` (override detection), `--no-system` (no sudo), `
 * **Inpainter:** big-LaMa (`inpainter.backend: lama`) fills masked regions using only the pixels around them; it was trained on photos, so on anime it gives smooth, plausible fills rather than drawn detail. It doesn't use the mosaic's colors as a hint the way the custom FFC inpainter (`backend: ffc`, needs training) does. Switch per run with `--inpaint-backend ffc|lama`. On CPU it takes about 4 s per 512×512 masked region.
 * **Video page links:** paste a video site's page link into the app (or pass it to `clearview-cli -i`) and yt-dlp finds the actual video. The app streams it; the CLI downloads it (with audio) to `~/.cache/clearview/downloads` first. For sites that need you to be logged in, set `CLEARVIEW_COOKIES_FROM_BROWSER=firefox` (or `chrome`, …) so yt-dlp uses that browser's cookies for the site. `clearview --probe <link>` checks a link without opening the app.
 * **Re-running** is safe and refreshes `configs/local.yaml`; put lasting changes in the preset it was generated from.
-* **Training on one machine and using the weights on another:** a checkpoint only loads with the same network sizes it was trained with. `default.yaml` and `fedora_rtx5060.yaml` match each other, but `ryzen_780m_laptop.yaml` uses smaller `segmenter`/`inpainter` networks.
+* **Training on one machine and using the weights on another:** a checkpoint only loads with the same network sizes it was trained with. `default.yaml` and `fedora_rtx5060.yaml` match each other, but `ryzen_780m_laptop.yaml` and `intel_iris_xe_laptop.yaml` use smaller `segmenter`/`inpainter` networks.
 
 ---
 
@@ -132,6 +133,7 @@ configs/
   default.yaml                      # Desktop 16 GB ROCm/CUDA defaults
   fedora_rtx5060.yaml               # Fedora + NVIDIA GeForce RTX 5060 (Blackwell sm_120, 8 GB GDDR7, NVENC)
   ryzen_780m_laptop.yaml            # Debian 13 + Ryzen 7 250 / Radeon 780M (16 GB shared DDR5, VAAPI)
+  intel_iris_xe_laptop.yaml         # Nobara/Fedora + i5-1135G7 / Iris Xe, 8 GB RAM (CPU AI, VAAPI encode)
 native/                             # Native C++20 desktop app (Dear ImGui + FFmpeg + ONNX Runtime)
   CMakeLists.txt
   scripts/setup_onnxruntime.sh      # 1-command ONNX Runtime SDK linker (--cuda / --rocm / --cpu)
@@ -157,4 +159,5 @@ tests/                              # Smoke tests
 ## 6. Hardware Tuning Tips
 - **NVIDIA RTX 5060 (8 GB GDDR7, Fedora):** Blackwell (`sm_120`) requires PyTorch built with **CUDA 12.8+ (`cu128`)** (`scripts/setup.sh` installs this automatically) and RPM Fusion `ffmpeg` for hardware **9th-Gen NVENC** (`hevc_nvenc` / `av1_nvenc`).
 - **AMD ROCm Precision:** use `float16` (setup writes it into `configs/local.yaml` on AMD GPUs). MIOpen runs `bfloat16` convolutions on a slow path: Real-ESRGAN was 4x slower in `bfloat16` than in `float16` on an RX 7800 XT, with float16 output within 60 dB PSNR of float32. Setup also sets `MIOPEN_FIND_MODE=FAST` on every AMD GPU; without it MIOpen spends 40-70 s benchmarking each new tile shape.
+- **Intel Iris Xe laptops (8 GB RAM):** `configs/intel_iris_xe_laptop.yaml`. PyTorch has no GPU build for 11th-gen Iris Xe, and ONNX Runtime's OpenVINO build has no Python 3.14 wheel (Nobara 44 / Fedora 44), so the AI runs on the CPU in float32 and the iGPU only decodes/encodes video. The upscaler is `realesr-animevideov3` (Real-ESRGAN's compact model for anime video): on 4 cores a 720p frame takes about 4 s instead of about 50 s with the anime 6B model, at half the RAM. A 480x360 test clip ran through detection, big-LaMa and 4x upscaling at about 1.7 s per frame. For sharper stills pass `--spandrel-weights checkpoints/RealESRGAN_x4plus_anime_6B.pth`. On CPU the upscaler uses channels-last memory layout (15-30% faster).
 - **16 GB Shared DDR5 Laptops:** Use `configs/ryzen_780m_laptop.yaml` (`chunk_size: 10`, `tile_size: 256`, `h264_vaapi`).
